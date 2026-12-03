@@ -59,8 +59,8 @@ python make_te.py --name TE_Super_Hornet_1v1_Intercept
 # Carrier Landing Practice: Solo F/A-18E airborne 5 NM astern of CVN-71, 30 min before sunset
 python te_builder.py carrier-landing --name TE_Super_Hornet_Carrier_Landing --time sunset-30 --date 2026-12-03
 
-# Massive 24v24 Guns-Only Mountain Dogfight at High Noon (12:00 KST, clear summer skies)
-python te_builder.py mountain-dogfight --name TE_24v24_Mountain_Guns_Only --time noon --date 2025-06-15
+# Massive 24v24 Guns-Only Mountain Dogfight at High Noon (ACE AI, 1-to-1 INTERCEPT pairing, inert CATM-9X anti-Winchester)
+python te_builder.py mountain-dogfight --name TE_24v24_Mountain_Guns_Only --time noon --date 2025-06-15 --commit-mode catm
 ```
 
 ### 4. Strict Binary Audit (`audit_te.py`)
@@ -164,7 +164,16 @@ To spawn any flight already airborne at `CurrentTime` with an exact heading and 
 
 #### `PackageClass` (155 bytes for 1 Flight), `SquadronClass` (1696 bytes), `TaskForceClass` (`76 + 18*n_wp` bytes)
 - **Package (155 bytes)**: 74-byte header (`CtIdx = 430`) + `elements(u8 = 1)` + `flight_vu(u32, u32)` + 48 zero bytes + `mission(u8)` at `+131` + `target_vu` (`+135`), `req_target_vu` (`+143`), `tot_ms` (`+151`).
-- **Squadron (1696 bytes)**: 74-byte header + stores/pilots + **`airbase_vu` (`u32, u32`) at `+1639`** + `specialty` (`1 = Air-to-Air Fighter`) at `+1655`.
+- **Squadron (1696 bytes)**: 74-byte header + stores + **48-pilot table starting at `+1095` (10 bytes per `PilotClass`, byte `+2 = pilot_skill_and_rating`: `0x04 = ACE`, `0x03 = Veteran`; note `TE_BMS_01_Low_Level` defaults to `40..42` = Recruit/Cadet/Rookie!)** + **`airbase_vu` (`u32, u32`) at `+1639`** + `specialty` (`1 = Air-to-Air Fighter`) at `+1655`.
+- **`.tea` (`TeamClass`)**: `airExperience` is at byte `+38` after the repeated team `entity_type` (`0..100`, default `80 = 0x50`; set to `100 = 0x64` for peak AI aggressiveness).
+- **Guns-Only AI Aggression & Anti-Winchester Behavior**:
+  - In Falcon BMS TE mode, `FlightClass::HasWeapons()` scans external pylons `1..15` (skipping `HP 0` internal gun) and 3D `DigitalBrain` evaluates A/A missile range at BVR distance. Slick 0-missile `SWEEP` flights at 30 NM immediately call `AbortFlight()` (`cur_wp` jumps to `WP_LAND`) and execute 180° `Separate()` bugouts (even player AI wingmen!).
+  - `te_builder.py mountain-dogfight` counters this with five coordinated changes:
+    1. All 48 pilots per squadron upgraded to **ACE (`0x04`)** and `.tea` `airExperience = 100`.
+    2. **100% full internal fuel** (`fuel_burnt = 0`) to eliminate Bingo RTB pressure.
+    3. **`INTERCEPT` (`mission = 9`, `WP action = 13`, `flags = 0x2001`, `priority = 255`)** with explicit 1-to-1 opposing flight `target_vu` pairing on `WP3`, `Package`, and `Flight.mission_target`.
+    4. **`--commit-mode catm` (default):** mounts inert, non-lethal **`CATM-9X` (`W#766`, `IsCATM 1`, `Strength = 0`, `DamageType = 10`)** on outer wingtip IR rails (`Range = 7 NM`, so AI charges straight in to WVR instead of BVR cranking, while `IsCATM 1` cannot kill anything).
+    5. **`--commit-mode rear-ir` (fallback):** mounts 1950s 1–2 NM rear-aspect-only missiles (`W#168 AIM-9B` / `W#122 AA-2C`, `Pk = 0.15`, `Strength > 0`) in case a scenario requires `Strength > 0` to bypass 2D Winchester checks while still preventing head-on BVR shots.
 - **TaskForce**: 74-byte header + `n_wp` × 18-byte waypoints (`haves = 0x0`) + 2-byte supply trailer (`0x00, 0x64`). Giving CVN-71 a straight-North leg `(310, 329) -> (310, 410)` with `uflags = 0x00104060`, `orders = 0x0B` steams the carrier at ~22 kt on `BRC 000°`.
 
 ---

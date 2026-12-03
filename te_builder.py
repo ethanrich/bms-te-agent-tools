@@ -248,6 +248,7 @@ class SquadronSpec:
     roster: int = 0xAAAAAAAA  # 32 aircraft across all 16 2-bit slots (supports up to 8x 4-ships)
     strength: int = 24
     specialty: int = 1  # 1 = Air-to-Air Fighter
+    pilot_skill: int = 4  # 0=Recruit, 1=Cadet, 2=Rookie, 3=Veteran, 4=Ace
 
 
 def compass_dir(dx: float, dy: float) -> int:
@@ -421,9 +422,36 @@ def build_squadron_record(template_sq: bytes, spec: SquadronSpec, sq_ct_idx: int
     struct.pack_into("<H", sq, 29, spec.camp_id)
     struct.pack_into("<I", sq, 35, spec.roster)
     struct.pack_into("<H", sq, 68, spec.camp_id)
+    # Upgrade all 48 PilotClass records (offset 1095, stride 10, byte +2 = pilot_skill_and_rating)
+    if spec.pilot_skill is not None:
+        skill_byte = max(0, min(4, spec.pilot_skill))
+        for k in range(48):
+            sq[1095 + k * 10 + 2] = skill_byte
     struct.pack_into("<II", sq, 1639, spec.airbase_vu, 0)
     sq[1655] = spec.specialty
     return bytes(sq)
+
+
+def boost_tea_air_experience(tea_bytes: bytes, teams: tuple[int, ...] = (1, 5, 6), air_exp: int = 100) -> bytes:
+    """Set TeamClass.airExperience (byte +38 after entity_type) in .tea for selected teams."""
+    tea = bytearray(tea_bytes)
+    if len(tea) < 48:
+        return bytes(tea)
+    et = bytes(tea[10:12])
+    p = 2
+    while p < len(tea) - 42:
+        idx = tea.find(et, p)
+        if idx == -1 or idx < 8:
+            break
+        vu_num, vu_cr = struct.unpack_from("<II", tea, idx - 8)
+        who, cteam, _ = struct.unpack_from("<BBH", tea, idx + 2)
+        if vu_cr == 0 and 0 < vu_num < 100000 and who <= 7 and who == cteam:
+            if who in teams:
+                tea[idx + 38] = max(0, min(100, air_exp))
+            p = idx + 100
+        else:
+            p = idx + 1
+    return bytes(tea)
 
 
 def build_squadron_info_record(template_sq_info: bytes, spec: SquadronSpec, sq_ct_idx: int) -> bytes:
@@ -734,8 +762,18 @@ def build_mountain_dogfight_te(
     time_spec: str = "noon",
     date_str: str = "2025-06-15",
     weather_type: int = 0,
+    commit_mode: str = "catm",
 ):
-    """Build a 24v24+ guns-only airborne formation dogfight over the KTO Hamgyong mountains."""
+    """Build a 24v24+ guns-only airborne formation dogfight over the KTO Hamgyong mountains.
+
+    commit_mode:
+      - 'catm'      : Inert non-lethal CATM-9X (W#766, IsCATM=1, Strength=0) on wingtips +
+                      live internal cannon; keeps combat strictly guns-only while preventing
+                      instant 30 NM Winchester RTB.
+      - 'rear-ir'   : 1950s rear-aspect-only 1-NM missiles (AIM-9B / AA-2C, Pk=0.15, Str>0) +
+                      live cannon (cannot fire head-on, forces head-on merge even if 2D checks Str>0).
+      - 'guns-only' : Slick cannon-only (zero wingtip stores).
+    """
     template_path = bms_dir / "Data" / "Campaign" / "TE_BMS_01_Low_Level.tac"
     ordered, file_map, cmp_raw, _, sq_info_tmpl, pkg_tmpl, sq_tmpl, _ = extract_template_records(
         template_path, bms_dir
@@ -745,7 +783,8 @@ def build_mountain_dogfight_te(
     _, _, _, wcd = parse_te.load_bms_db(bms_dir)
     wld = load_wld(bms_dir, wcd)
 
-    # Resolve aircraft CtIdx, FuelWeight, and internal Gun weapon from Falcon4_VCD.xml
+    # Resolve aircraft CtIdx, FuelWeight, internal Gun, and outer IR wingtip hardpoints from Falcon4_VCD.xml
+    from query_bms_db import get_aircraft_hardpoints
     obj_dir = bms_dir / "Data" / "Terrdata" / "objects"
     vcd_gun = {}
     for elem in ET.parse(obj_dir / "Falcon4_VCD.xml").getroot():
@@ -759,9 +798,27 @@ def build_mountain_dogfight_te(
     for nm in (f16_aircraft, f18_aircraft, enemy1_aircraft, enemy2_aircraft):
         fl_ct, sq_ct = resolve_exact_aircraft(bms_dir, nm)
         fuel_w = get_aircraft_fuel_weight(bms_dir, nm) or 10000
-        gun_lo = {0: vcd_gun[nm]}
-        validate_loadout(bms_dir, nm, gun_lo, wcd, wld)
-        ac_info[nm] = (fl_ct, sq_ct, fuel_w, gun_lo)
+        _, hps = get_aircraft_hardpoints(bms_dir, nm, wcd, wld)
+        lo = {0: vcd_gun[nm]}
+        validate_loadout(bms_dir, nm, lo, wcd, wld)
+
+        # Find outer symmetric IR wingtip rails (first & last pylon allowing IR missiles)
+        ir_hps = [
+            hp for hp, info in sorted(hps.items())
+            if info["type"] == "wld"
+            and any(any(k in wn for k in ("AIM-9", "AA-11", "AA-8", "PL-10", "CATM-9")) for _, _, wn in info["weapons"])
+        ]
+        if commit_mode == "catm" and len(ir_hps) >= 2:
+            # W#766 CATM-9X: IsCATM=1, Strength=0, DamageType=10 (completely inert/non-lethal)
+            lo[ir_hps[0]] = (766, 1)
+            lo[ir_hps[-1]] = (766, 1)
+        elif commit_mode == "rear-ir" and len(ir_hps) >= 2:
+            # 1950s rear-aspect-only 1-2 NM IR missiles (cannot fire head-on, Str>0 prevents Winchester)
+            wid_rear = 168 if nm in (f16_aircraft, f18_aircraft) else 122  # AIM-9B / AA-2C
+            lo[ir_hps[0]] = (wid_rear, 1)
+            lo[ir_hps[-1]] = (wid_rear, 1)
+
+        ac_info[nm] = (fl_ct, sq_ct, fuel_w, lo)
 
     # Mountain merge zone: Nangnim / Hamgyong Range in KTO, center (520, 750)
     # Terrain peaks up to 7,999 ft, valleys down to 829 ft (avg ~4,869 ft)
@@ -779,31 +836,31 @@ def build_mountain_dogfight_te(
         next_cid += 1
         return c
 
-    # 4 Squadrons: 2 Friendly (Team 1 U.S. -> player can pick F-16 or F/A-18E!) + 2 Enemy (Team 6 DPRK)
+    # 4 Squadrons (ALL ACE pilots, skill=4): 2 Friendly (Team 1 U.S.) + 2 Enemy (Team 6 DPRK)
     sq_specs = [
         SquadronSpec(
             vu_id=8005, camp_id=alloc_cid(), team=1, aircraft=f16_aircraft,
             airbase_vu=KTO_AIRBASES["Osan"]["vu"], airbase_grid=KTO_AIRBASES["Osan"]["grid"],
             display_name=f"{KTO_AIRBASES['Osan']['name']} - {f16_aircraft}",
-            roster=0xAAAAAAAA, strength=24,
+            roster=0xAAAAAAAA, strength=24, pilot_skill=4,
         ),
         SquadronSpec(
             vu_id=8006, camp_id=alloc_cid(), team=1, aircraft=f18_aircraft,
             airbase_vu=KTO_AIRBASES["Gunsan"]["vu"], airbase_grid=KTO_AIRBASES["Gunsan"]["grid"],
             display_name=f"{KTO_AIRBASES['Gunsan']['name']} - {f18_aircraft}",
-            roster=0xAAAAAAAA, strength=24,
+            roster=0xAAAAAAAA, strength=24, pilot_skill=4,
         ),
         SquadronSpec(
             vu_id=8007, camp_id=alloc_cid(), team=6, aircraft=enemy1_aircraft,
             airbase_vu=KTO_AIRBASES["Sunan"]["vu"], airbase_grid=KTO_AIRBASES["Sunan"]["grid"],
             display_name=f"{KTO_AIRBASES['Sunan']['name']} - {enemy1_aircraft}",
-            roster=0xAAAAAAAA, strength=24,
+            roster=0xAAAAAAAA, strength=24, pilot_skill=4,
         ),
         SquadronSpec(
             vu_id=8008, camp_id=alloc_cid(), team=6, aircraft=enemy2_aircraft,
             airbase_vu=KTO_AIRBASES["Kuum-Ni"]["vu"], airbase_grid=KTO_AIRBASES["Kuum-Ni"]["grid"],
             display_name=f"{KTO_AIRBASES['Kuum-Ni']['name']} - {enemy2_aircraft}",
-            roster=0xAAAAAAAA, strength=24,
+            roster=0xAAAAAAAA, strength=24, pilot_skill=4,
         ),
     ]
 
@@ -814,17 +871,26 @@ def build_mountain_dogfight_te(
         unit_records.append(build_squadron_record(sq_tmpl, sq, sq_ct))
         sq_infos.append(build_squadron_info_record(sq_info_tmpl, sq, sq_ct))
 
-    # Build tight stacked wall formations for all flights
-    # Friendly wall (heading straight North 000): F-16s on West wing, F/A-18Es on East wing
-    # Enemy wall (heading straight South 180): MiG-29S on West wing, Su-27s on East wing
-    next_pkg_vu = 12006
-    next_fl_vu = 20006
+    # Pre-assign Flight VU_IDs so each Friendly 4-ship directly INTERCEPT-targets its paired Enemy 4-ship (and vice versa!)
+    n_f = flights_per_type
+    blue_vus = [20006 + i for i in range(2 * n_f)]
+    red_vus = [20006 + 2 * n_f + i for i in range(2 * n_f)]
 
-    def add_group(sq: SquadronSpec, cs_id: int, offsets: list[tuple[int, int, int]], heading_north: bool):
-        nonlocal next_pkg_vu, next_fl_vu
+    next_pkg_vu = 12006
+
+    def add_group(
+        sq: SquadronSpec,
+        cs_id: int,
+        offsets: list[tuple[int, int, int]],
+        heading_north: bool,
+        own_vus: list[int],
+        target_vus: list[int],
+    ):
+        nonlocal next_pkg_vu
         fl_ct, _, fuel_w, gun_lo = ac_info[sq.aircraft]
         for idx, (dx, dy, d_alt) in enumerate(offsets):
-            fl_vu = next_fl_vu; next_fl_vu += 1
+            fl_vu = own_vus[idx]
+            tgt_vu = target_vus[idx]
             pkg_vu = next_pkg_vu; next_pkg_vu += 1
             fl_cid = alloc_cid()
             pkg_cid = alloc_cid()
@@ -832,14 +898,14 @@ def build_mountain_dogfight_te(
             if heading_north:
                 sx, sy = center_x + dx, friendly_y + dy
                 back_y = sy - 10
-                tgt_y = enemy_y + dy
+                tgt_y = enemy_y - dy  # exact opposing flight position
                 merge_y = center_y
                 egress_y = sy - 25
                 ldir = 0  # North
             else:
                 sx, sy = center_x + dx, enemy_y - dy
                 back_y = sy + 10
-                tgt_y = friendly_y - dy
+                tgt_y = friendly_y + dy  # exact opposing flight position
                 merge_y = center_y
                 egress_y = sy + 25
                 ldir = 4  # South
@@ -859,34 +925,34 @@ def build_mountain_dogfight_te(
                 # WP2: Past formation push point directly behind spawn
                 WaypointSpec(
                     gx=sx, gy=back_y, alt_ft=alt,
-                    arrive_ms=cur_time - t_back, action=0, route_action=11, formation=0x80,
-                    flags=0x102004,
+                    arrive_ms=cur_time - t_back, action=0, route_action=0, formation=0x80,
+                    flags=0x0,
                 ),
-                # WP3 (CURRENT WP): Straight head-on SWEEP right through enemy wall!
+                # WP3 (CURRENT WP): Direct INTERCEPT locked onto paired opposing 4-ship!
                 WaypointSpec(
                     gx=sx, gy=tgt_y, alt_ft=alt,
-                    arrive_ms=cur_time + t_merge_thru, action=11, route_action=11, formation=0x80,
-                    flags=0x6001,
+                    arrive_ms=cur_time + t_merge_thru, action=13, route_action=0, formation=0x80,
+                    flags=0x2001, target_vu=tgt_vu,
                 ),
-                # WP4: Loiter SWEEP over the mountain merge box for 30 min so everyone stays fighting
+                # WP4: CAP/Furball loiter over the mountain merge box for 35 min so survivors keep fighting
                 WaypointSpec(
                     gx=center_x, gy=merge_y, alt_ft=alt,
                     arrive_ms=cur_time + t_merge_thru + t_to_loiter,
-                    depart_ms=cur_time + t_merge_thru + t_to_loiter + 1_800_000,
-                    action=11, route_action=11, formation=0x80,
+                    depart_ms=cur_time + t_merge_thru + t_to_loiter + 2_100_000,
+                    action=12, route_action=0, formation=0x80,
                     flags=0x2061,
                 ),
                 # WP5: Egress
                 WaypointSpec(
                     gx=sx, gy=egress_y, alt_ft=alt + 4000,
-                    arrive_ms=cur_time + t_merge_thru + t_to_loiter + 2_100_000,
+                    arrive_ms=cur_time + t_merge_thru + t_to_loiter + 2_400_000,
                     action=0, route_action=0, formation=0x41,
                     flags=0x202800,
                 ),
                 # WP6: Land at home airbase
                 WaypointSpec(
                     gx=sq.airbase_grid[0], gy=sq.airbase_grid[1], alt_ft=0,
-                    arrive_ms=cur_time + t_merge_thru + t_to_loiter + 3_300_000,
+                    arrive_ms=cur_time + t_merge_thru + t_to_loiter + 3_600_000,
                     action=7, route_action=0, formation=0x41,
                     flags=0x202900, target_vu=sq.airbase_vu,
                 ),
@@ -905,34 +971,37 @@ def build_mountain_dogfight_te(
                 spawn_grid=(sx, sy),
                 spawn_alt_ft=alt,
                 cur_wp=3,
-                mission=7,  # SWEEP
+                mission=9,  # INTERCEPT (explicit paired flight target!)
                 last_dir=ldir,
                 callsign_id=cs_id,
                 callsign_num=idx + 1,
                 loadout=gun_lo,
                 waypoints=wps,
-                fuel_burnt=1200,
+                fuel_burnt=0,  # 100% full internal tanks (zero Bingo pressure!)
                 tot_ms=cur_time + t_merge_thru,
-                mot_ms=cur_time + t_merge_thru + 1_800_000,
-                pkg_target_grid=(center_x, merge_y),
+                mot_ms=cur_time + t_merge_thru + 2_100_000,
+                mission_target=tgt_vu,
+                pkg_target_grid=(sx, tgt_y),
+                pkg_target_vu=tgt_vu,
+                priority=255,
             )
             unit_records.append(build_package_record(pkg_tmpl, fl_spec, cur_time))
             unit_records.append(build_flight_record(fl_spec, fl_ct, fuel_w, cur_time))
 
     # Build staggered formation offsets (dx km, dy km, d_alt ft) — tight visual wall with safe separation
-    west_offsets = [(-2 - i * 2, -i, i * 1000) for i in range(flights_per_type)]
-    east_offsets = [(+2 + i * 2, -i, i * 1000) for i in range(flights_per_type)]
+    west_offsets = [(-2 - i * 2, -i, i * 1000) for i in range(n_f)]
+    east_offsets = [(+2 + i * 2, -i, i * 1000) for i in range(n_f)]
 
-    add_group(sq_specs[0], CALLSIGNS["Viper"], west_offsets, heading_north=True)
-    add_group(sq_specs[1], CALLSIGNS["Hornet"], east_offsets, heading_north=True)
-    add_group(sq_specs[2], CALLSIGNS["Cobra"], west_offsets, heading_north=False)
-    add_group(sq_specs[3], CALLSIGNS["Shark"], east_offsets, heading_north=False)
+    add_group(sq_specs[0], CALLSIGNS["Viper"],  west_offsets, True,  blue_vus[:n_f], red_vus[:n_f])
+    add_group(sq_specs[1], CALLSIGNS["Hornet"], east_offsets, True,  blue_vus[n_f:], red_vus[n_f:])
+    add_group(sq_specs[2], CALLSIGNS["Cobra"],  west_offsets, False, red_vus[:n_f],  blue_vus[:n_f])
+    add_group(sq_specs[3], CALLSIGNS["Shark"],  east_offsets, False, red_vus[n_f:],  blue_vus[n_f:])
 
-    per_side = flights_per_type * 2 * 4
+    per_side = n_f * 2 * 4
     briefing = (
-        f"Massive {per_side}v{per_side} guns-only furball over the KTO Hamgyong Mountains! "
-        f"Fly {f16_aircraft} (Viper) or {f18_aircraft} (Hornet) in formation heading North "
-        f"into {per_side} {enemy1_aircraft}/{enemy2_aircraft} bandits {actual_nm:.0f} NM ahead."
+        f"Massive {per_side}v{per_side} guns-only furball over the KTO Hamgyong Mountains (ACE AI)! "
+        f"Fly {f16_aircraft} (Viper) or {f18_aircraft} (Hornet) heading North into {per_side} "
+        f"{enemy1_aircraft}/{enemy2_aircraft} bandits {actual_nm:.0f} NM ahead."
     )
     new_cmp = replace_cmp_squadron_table(
         bytearray(cmp_raw),
@@ -942,6 +1011,9 @@ def build_mountain_dogfight_te(
         team_points={1: 50, 6: 50},
         cur_time_ms=cur_time,
     )
+
+    # Boost Team 1 & Team 6 airExperience to 100 in .tea
+    file_map[".tea"] = boost_tea_air_experience(file_map[".tea"], teams=(1, 6), air_exp=100)
 
     # Update .te so both Team 1 (U.S.) and Team 6 (DPRK) are active
     te_txt = file_map[".te"].decode("ascii", errors="replace").replace("6 0 0", "6 50 0")
@@ -980,6 +1052,12 @@ def main():
     p_dog.add_argument("--time", default="noon", help="Time spec: 'noon', 'sunset-30', 'HH:MM' (KST), or 'HH:MMZ'")
     p_dog.add_argument("--date", default="2025-06-15", help="Calendar date YYYY-MM-DD written to .twx")
     p_dog.add_argument("--weather", type=int, default=0, help="Weather type: 0=SUNNY, 1=FAIR, 2=POOR, 3=INCLEMENT")
+    p_dog.add_argument(
+        "--commit-mode",
+        choices=("catm", "rear-ir", "guns-only"),
+        default="catm",
+        help="Anti-Winchester AI commit mode: 'catm' (inert CATM-9X, default), 'rear-ir' (1-NM rear-aspect AIM-9B/AA-2C), or 'guns-only'",
+    )
 
     args = ap.parse_args()
     bms_dir = Path(args.bms_dir)
@@ -1015,6 +1093,7 @@ def main():
             time_spec=args.time,
             date_str=args.date,
             weather_type=args.weather,
+            commit_mode=args.commit_mode,
         )
 
 
