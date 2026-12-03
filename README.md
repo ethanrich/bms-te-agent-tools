@@ -172,8 +172,8 @@ To spawn any flight already airborne at `CurrentTime` with an exact heading and 
     1. All 48 pilots per squadron upgraded to **ACE (`0x04`)** and `.tea` `airExperience = 100`.
     2. **100% full internal fuel** (`fuel_burnt = 0`) to eliminate Bingo RTB pressure.
     3. **`INTERCEPT` (`mission = 9`, `WP action = 13`, `flags = 0x2001`, `priority = 255`)** with explicit 1-to-1 opposing flight `target_vu` pairing on `WP3`, `Package`, and `Flight.mission_target`.
-    4. **`--commit-mode catm` (default):** mounts inert, non-lethal **`CATM-9X` (`W#766`, `IsCATM 1`, `Strength = 0`, `DamageType = 10`)** on outer wingtip IR rails (`Range = 7 NM`, so AI charges straight in to WVR instead of BVR cranking, while `IsCATM 1` cannot kill anything).
-    5. **`--commit-mode rear-ir` (fallback):** mounts 1950s 1–2 NM rear-aspect-only missiles (`W#168 AIM-9B` / `W#122 AA-2C`, `Pk = 0.15`, `Strength > 0`) in case a scenario requires `Strength > 0` to bypass 2D Winchester checks while still preventing head-on BVR shots.
+    4. **`--commit-mode catm` (default, verified in-game in BMS 4.38):** mounts inert, non-lethal **`CATM-9X` (`W#766`, `IsCATM 1`, `Strength = 0`, `DamageType = 10`)** on outer wingtip IR rails (`Range = 7 NM`). Confirmed in live 24v24 flights to defeat instant 30 NM Winchester RTB and commit all AI flights straight into a WVR guns-only furball with zero missile kills.
+    5. **`--commit-mode rear-ir` (optional):** mounts 1950s 1–2 NM rear-aspect-only missiles (`W#168 AIM-9B` / `W#122 AA-2C`, `Pk = 0.15`, `Strength > 0`) for vintage rear-aspect IR + guns scenarios.
 - **TaskForce**: 74-byte header + `n_wp` × 18-byte waypoints (`haves = 0x0`) + 2-byte supply trailer (`0x00, 0x64`). Giving CVN-71 a straight-North leg `(310, 329) -> (310, 410)` with `uflags = 0x00104060`, `orders = 0x0B` steams the carrier at ~22 kt on `BRC 000°`.
 
 ---
