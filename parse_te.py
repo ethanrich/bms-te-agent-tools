@@ -322,6 +322,45 @@ def decode_flight_waypoints(chunk: bytes, cur_time_ms: int) -> tuple[list[dict],
     return wps, post
 
 
+def decode_twx(twx_path: Path) -> dict | None:
+    """Decode a Falcon BMS 4.38 companion .twx weather/date sidecar (ver=8, 728 bytes)."""
+    if not twx_path.exists() or twx_path.stat().st_size < 24:
+        return None
+    raw = twx_path.read_bytes()
+    ver, yr, mo, dy, tms, wtype = struct.unpack_from("<6I", raw, 0)
+    info: dict = {
+        "version": ver,
+        "date": f"{yr:04d}-{mo:02d}-{dy:02d}",
+        "time_ms": tms,
+        "weather": WEATHER_NAMES.get(wtype, f"TYPE_{wtype}"),
+        "weather_id": wtype,
+    }
+    if ver == 8 and len(raw) >= 728:
+        wtype2 = struct.unpack_from("<I", raw, 24)[0]
+        ceil_ft, base_ft, _, top_ft = struct.unpack_from("<4i", raw, 48)
+        cover = round(struct.unpack_from("<f", raw, 88)[0], 3)
+        forecasts = [WEATHER_NAMES.get(struct.unpack_from("<i", raw, o)[0], "?") for o in (248, 256, 264, 272, 280, 288)]
+        wind_dir, wind_sfc = struct.unpack_from("<2i", raw, 296)
+        temps = struct.unpack_from("<4i", raw, 696)
+        press = struct.unpack_from("<4i", raw, 712)
+        idx = wtype if 0 <= wtype <= 3 else 0
+        info.update({
+            "weather_2": WEATHER_NAMES.get(wtype2, f"TYPE_{wtype2}"),
+            "cloud_base_ft": base_ft,
+            "cloud_top_ft": top_ft,
+            "ceiling_ft": ceil_ft,
+            "cloud_cover": cover,
+            "wind_dir_deg": wind_dir,
+            "wind_sfc_kt": wind_sfc,
+            "temp_c": temps[idx],
+            "pressure_hpa": press[idx],
+            "temps_by_type": list(temps),
+            "pressure_by_type": list(press),
+            "forecast_6step": forecasts,
+        })
+    return info
+
+
 def parse_tac(tac_path: Path, bms_dir: Path) -> dict:
     ct_by_idx, ucd_by_ct, vcd_by_ct, wcd_by_idx = load_bms_db(bms_dir)
     files = unpack_tac(tac_path)
@@ -439,16 +478,7 @@ def parse_tac(tac_path: Path, bms_dir: Path) -> dict:
 
         units.append(entry)
 
-    twx_info = None
-    twx_path = tac_path.with_suffix(".twx")
-    if twx_path.exists() and twx_path.stat().st_size >= 24:
-        ver, yr, mo, dy, tms, wtype = struct.unpack_from("<6I", twx_path.read_bytes(), 0)
-        twx_info = {
-            "version": ver,
-            "date": f"{yr:04d}-{mo:02d}-{dy:02d}",
-            "time_ms": tms,
-            "weather": WEATHER_NAMES.get(wtype, f"TYPE_{wtype}"),
-        }
+    twx_info = decode_twx(tac_path.with_suffix(".twx"))
 
     return {
         "file": str(tac_path),
@@ -472,6 +502,13 @@ def print_report(result: dict, enemies_only: bool = False, details: bool = False
     twx = result.get("twx")
     twx_str = f" | Date: {twx['date']} ({twx['weather']})" if twx else " | No .twx (uses PC date)"
     print(f"Time     : {result.get('time_kst', '?')} ({result.get('time_utc', '?')}){twx_str}")
+    if details and twx and "cloud_base_ft" in twx:
+        fc = "/".join(w[:3] for w in twx["forecast_6step"])
+        print(
+            f"Weather  : base={twx['cloud_base_ft']:,} ft, tops={twx['cloud_top_ft']:,} ft, "
+            f"cover={int(round(twx['cloud_cover']*100))}%, wind={twx['wind_dir_deg']:03d}@{twx['wind_sfc_kt']}kt, "
+            f"temp={twx['temp_c']}C, QNH={twx['pressure_hpa']} hPa, forecast=[{fc}]"
+        )
     if result["briefing"]:
         print(f"Briefing : {result['briefing']}")
     print(f"Units    : {result['parsed_units']}/{result['expected_units']} | Triggered Events: {result['event_count']}")

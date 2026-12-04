@@ -186,21 +186,149 @@ def query_kto_airbases(bms_dir: Path) -> list[tuple[int, int, int, int, int, str
     return sorted(results, key=lambda r: (r[3], r[5]))
 
 
+def query_carrier_taskforces(bms_dir: Path) -> list[dict]:
+    """List all Carrier / LHD / Amphib TaskForces from Falcon4_CT/UCD/VCD.xml with exact rosters."""
+    ct, ucd_by_ct, vcd_by_ct, _ = load_bms_db(bms_dir)
+    results = []
+    for ct_idx, c in sorted(ct.items()):
+        if c["Domain"] == "4" and c["Class"] == "6" and c["Type"] == "1":
+            u = ucd_by_ct.get(ct_idx)
+            if not u:
+                continue
+            ships = []
+            roster = 0
+            for slot in range(16):
+                vct = int(u.get(f"VehicleCtIdx_{slot}", "0") or "0")
+                if not vct:
+                    continue
+                ne = int(u.get(f"NumElements_{slot}", "1") or "1")
+                vnm = vcd_by_ct.get(vct, {}).get("Name", f"CT#{vct}")
+                el_nm = f"{u.get(f'ElementNamePrefix_{slot}', '')} {u.get(f'ElementName_{slot}', '')}".strip() or vnm
+                ships.append((ne, el_nm, vnm))
+                roster |= (ne << (slot * 2))
+            if ships and any(k in (ships[0][1] + " " + ships[0][2]) for k in ("CVN", "LHA", "LHD", "CV-", "Kuznetsov", "Liaoning", "Shandong", "Fujian", "Carrier")):
+                results.append({
+                    "ct_idx": ct_idx,
+                    "et": ct_idx + 100,
+                    "ucd_name": u.get("Name", ""),
+                    "roster": roster,
+                    "ship_count": sum(s[0] for s in ships),
+                    "flagship": ships[0][1],
+                    "ships": ships,
+                })
+    return results
+
+
+def query_tankers(bms_dir: Path) -> list[dict]:
+    """Scan Data\\Sim\\Acdata\\*.txtpb for aerial refueling tankers and their boom/drogue capabilities."""
+    ac_dir = bms_dir / "Data" / "Sim" / "Acdata"
+    results = []
+    if not ac_dir.exists():
+        return results
+    for p in sorted(ac_dir.glob("*.txtpb")):
+        txt = p.read_text(errors="replace")
+        if "tanker_refuel_service:" not in txt:
+            continue
+        def grab(key: str, default: str = "") -> str:
+            for ln in txt.splitlines():
+                s = ln.strip()
+                if s.startswith(key + ":"):
+                    return s.split(":", 1)[1].strip()
+            return default
+        service = grab("tanker_refuel_service")
+        if not service or service == "REFUEL_NONE":
+            continue
+        results.append({
+            "name": p.stem,
+            "service": service,
+            "tacan_type": grab("tacan_type", "NONE"),
+            "num_booms": grab("num_booms", "0"),
+            "num_drogues": grab("num_drogues", "0"),
+            "refuel_speed_kts": grab("refuel_speed_kts", "?"),
+            "refuel_alt_ft": grab("refuel_altitude_ft", "?"),
+        })
+    return results
+
+
+def query_coastal_airbases(
+    bms_dir: Path,
+    team: int | None = None,
+    distance_nm: float = 80.0,
+) -> list[dict]:
+    """Find KTO coastal airbases with verified 0 ft open ocean at `distance_nm` offshore."""
+    km_to_nm = 1.0 / 1.852
+    dist_km = int(round(distance_nm / km_to_nm))
+    bil = (bms_dir / "Data" / "Terrdata" / "korea" / "terrain" / "TERRAIN_POLAK.BIL").read_bytes()
+
+    def elev(gx: int, gy: int) -> int:
+        return struct.unpack_from("<h", bil, ((1023 - gy) * 1024 + gx) * 2)[0]
+
+    results = []
+    for vu, gx, gy, owner, cid, nm in query_kto_airbases(bms_dir):
+        if team is not None and owner != team:
+            continue
+        for side, step in (("EAST", 1), ("WEST", -1)):
+            coast_x = None
+            for d in range(1, 25):
+                cx = gx + d * step
+                if 10 <= cx <= 1013 and all(elev(cx + k * step, gy) == 0 for k in range(10)):
+                    coast_x = cx
+                    break
+            if coast_x is None:
+                continue
+            csg_x = coast_x + dist_km * step
+            if not (25 <= csg_x <= 998 and 35 <= gy <= 988):
+                continue
+            box_max = max(
+                elev(x, y)
+                for x in range(csg_x - 20, csg_x + 21, 2)
+                for y in range(gy - 25, gy + 26, 2)
+            )
+            route_max = max(elev(x, gy) for x in range(min(coast_x, csg_x), max(coast_x, csg_x) + 1))
+            if box_max == 0:
+                results.append({
+                    "side": side,
+                    "vu": vu,
+                    "cid": cid,
+                    "team": owner,
+                    "name": nm,
+                    "grid": (gx, gy),
+                    "elev_ft": elev(gx, gy),
+                    "coast_grid": (coast_x, gy),
+                    "coast_dist_km": abs(coast_x - gx),
+                    "csg_grid": (csg_x, gy),
+                    "dist_coast_nm": abs(csg_x - coast_x) * km_to_nm,
+                    "dist_base_nm": abs(csg_x - gx) * km_to_nm,
+                    "box_max_ft": box_max,
+                    "route_max_ft": route_max,
+                })
+    return sorted(results, key=lambda r: (r["team"], r["side"], r["coast_dist_km"]))
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Query Falcon BMS 4.38 XML databases, KTO terrain, callsigns, and airbases.")
+    ap = argparse.ArgumentParser(description="Query Falcon BMS 4.38 XML databases, KTO terrain, carriers, tankers, callsigns, and airbases.")
     ap.add_argument("--aircraft", help="Substring search for aircraft name (e.g. 'F/A-18E', 'J-16')")
     ap.add_argument("--weapon", help="Substring search for weapon name (e.g. 'AIM-120', 'PL-15')")
     ap.add_argument("--callsign", help="Substring search for BMS callsign ID (e.g. 'Viper', 'Hornet')")
     ap.add_argument("--terrain", help="Query KTO terrain elevation in ft at 'x,y' (and 20km radius stats)")
     ap.add_argument("--find-mountains", action="store_true", help="List top KTO mountain corridors from TERRAIN_POLAK.BIL")
-    ap.add_argument("--airbases", action="store_true", help="List verified KTO static airbases (VU_ID, grid, team owner)")
+    ap.add_argument("--airbases", action="store_true", help="List all 80 KTO static airbases (VU_ID, grid, team owner)")
+    ap.add_argument("--coastal-airbases", action="store_true", help="Find coastal airbases with verified 0 ft open sea offshore")
+    ap.add_argument("--team", type=int, default=None, help="Optional Team ID filter for --coastal-airbases (e.g. 6 = DPRK)")
+    ap.add_argument("--distance-nm", type=float, default=80.0, help="Offshore CSG distance in NM for --coastal-airbases (default 80)")
+    ap.add_argument("--carriers", action="store_true", help="List all Carrier / LHD Naval TaskForces (CtIdx, roster, ships)")
+    ap.add_argument("--tankers", action="store_true", help="List all aerial refueling tankers (boom/drogue, TACAN, speed/alt)")
     ap.add_argument("--all-weapons", action="store_true", help="Show all weapons per pylon (default filters to A/A, tanks, pods)")
     ap.add_argument("--bms-dir", default=DEFAULT_BMS_DIR, help=f"Falcon BMS install directory (default: {DEFAULT_BMS_DIR})")
     args = ap.parse_args()
 
     bms_dir = Path(args.bms_dir)
-    if not any([args.aircraft, args.weapon, args.callsign, args.terrain, args.find_mountains, args.airbases]):
-        ap.error("Specify at least one of --aircraft, --weapon, --callsign, --terrain, --find-mountains, --airbases")
+    if not any([
+        args.aircraft, args.weapon, args.callsign, args.terrain,
+        args.find_mountains, args.airbases, args.coastal_airbases,
+        args.carriers, args.tankers,
+    ]):
+        ap.error("Specify at least one query flag (--aircraft, --weapon, --callsign, --terrain, --find-mountains, --airbases, --coastal-airbases, --carriers, --tankers)")
 
     if args.weapon:
         _, _, _, wcd = load_bms_db(bms_dir)
@@ -233,9 +361,35 @@ def main():
             print(f"  center=({gx:3d}, {gy:3d})  avg={avg:5.0f} ft  max={mx:5,d} ft  min={mn:5,d} ft")
 
     if args.airbases:
-        print("=== Verified KTO Static Airbases (Te_New_Nt.tac) ===")
+        print("=== Verified KTO Static Airbases (Te_New_Nt.tac + CampObjData.XML) ===")
         for ab_vu, x, y, owner, cid, ab_nm in query_kto_airbases(bms_dir):
             print(f"  vu={ab_vu:4d}  grid=({x:3d},{y:3d})  team={owner}  cid={cid:4d}  {ab_nm}")
+
+    if args.coastal_airbases:
+        print(f"=== Coastal KTO Airbases with Verified 0 ft Open Sea at {args.distance_nm:.0f} NM Offshore ===")
+        for r in query_coastal_airbases(bms_dir, team=args.team, distance_nm=args.distance_nm):
+            print(
+                f"  [{r['side']:4s} T{r['team']}] vu={r['vu']:4d} cid={r['cid']:4d} grid={str(r['grid']):9s} "
+                f"el={r['elev_ft']:3d}ft | coast={str(r['coast_grid']):9s} ({r['coast_dist_km']:2d}km) | "
+                f"CSG={str(r['csg_grid']):9s} ({r['dist_coast_nm']:.1f}NM coast / {r['dist_base_nm']:.1f}NM base, "
+                f"route_max={r['route_max_ft']}ft) | {r['name']}"
+            )
+
+    if args.carriers:
+        print("=== Carrier / LHD Naval TaskForces (Falcon4_CT/UCD/VCD.xml) ===")
+        for tf in query_carrier_taskforces(bms_dir):
+            print(
+                f"  CtIdx={tf['ct_idx']:4d} (et={tf['et']:4d}) | {tf['ucd_name']:10s} | "
+                f"ships={tf['ship_count']:2d} | roster={tf['roster']:#010x} | {tf['flagship']}"
+            )
+
+    if args.tankers:
+        print("=== Aerial Refueling Tankers (Data\\Sim\\Acdata\\*.txtpb) ===")
+        for tk in query_tankers(bms_dir):
+            print(
+                f"  {tk['name']:14s} | service={tk['service']:13s} | booms={tk['num_booms']} drogues={tk['num_drogues']} | "
+                f"TACAN={tk['tacan_type']:12s} | {tk['refuel_speed_kts']} kts @ {tk['refuel_alt_ft']} ft"
+            )
 
     if args.aircraft:
         matches = find_aircraft_records(bms_dir, args.aircraft)
