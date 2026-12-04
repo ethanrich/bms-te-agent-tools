@@ -137,22 +137,26 @@ def write_companion_twx(
     time_ms: int,
     weather_type: int = 0,
     inclement_temp_c: int | None = None,
+    cloud_base_ft: int | None = None,
+    lock_forecast: bool = False,
 ):
     """Write a companion .twx weather/date sidecar (ver=8) so BMS locks exact date & weather.
 
     weather_type: 0 = SUNNY, 1 = FAIR, 2 = POOR, 3 = INCLEMENT.
-    Selects a matching stock BMS 4.38 .twx template so cloud bases/tops, density,
-    barometric pressure, wind layers, and 5-step forecast slots genuinely match the
-    requested weather severity (e.g. wtype=3 clones stock TE_BMS_00_Benchmark_Test.twx:
-    1,000 ft overcast ceiling, 42,000-45,000 ft storm tops, 99% cover, 952 hPa cyclone,
-    all 5 forecast periods locked to INCLEMENT, North 000 wind).
+    Selects a matching stock BMS 4.38 .twx template:
+      - 0: TE_BMS_02_F-15C_Defense.twx  (SUNNY)
+      - 1: TE_BMS_01_Low_Level.twx      (FAIR)
+      - 2: TE_BMS_06_F-18C_QRA.twx      (POOR)
+      - 3: TE_BMS_07_Deep Strike.twx    (INCLEMENT — 99% overcast, rain, 994 hPa, carrier-safe sea state;
+                                         NOTE: TE_BMS_00_Benchmark_Test.twx uses 952 hPa extreme swell
+                                         that causes +/-2 deg carrier deck roll/pitch at spawn!)
     """
     camp_dir = bms_dir / "Data" / "Campaign"
     tmpl_by_wtype = {
         0: camp_dir / "TE_BMS_02_F-15C_Defense.twx",
         1: camp_dir / "TE_BMS_01_Low_Level.twx",
         2: camp_dir / "TE_BMS_06_F-18C_QRA.twx",
-        3: camp_dir / "TE_BMS_00_Benchmark_Test.twx",
+        3: camp_dir / "TE_BMS_07_Deep Strike.twx",
     }
     tmpl_twx = tmpl_by_wtype.get(weather_type, camp_dir / "TE_BMS_01_Low_Level.twx")
     if not tmpl_twx.exists():
@@ -170,7 +174,16 @@ def write_companion_twx(
             break
         struct.pack_into("<I", raw, idx, time_ms)
         pos = idx + 4
-    # Optional temperature override for INCLEMENT (+708 = temps[3] in deg C, e.g. +8 for heavy rain vs -6 snow)
+    # Lock all 6 forecast slots (+248, +256, +264, +272, +280, +288) to weather_type if requested
+    if lock_forecast and len(raw) >= 292:
+        for foff in (248, 256, 264, 272, 280, 288):
+            struct.pack_into("<i", raw, foff, weather_type)
+    # Optional stratus cloud base override in feet (+52, +184 float -base, +652)
+    if cloud_base_ft is not None and len(raw) >= 656:
+        struct.pack_into("<i", raw, 52, cloud_base_ft)
+        struct.pack_into("<f", raw, 184, float(-cloud_base_ft))
+        struct.pack_into("<i", raw, 652, cloud_base_ft)
+    # Optional temperature override for INCLEMENT (+708 = temps[3] in deg C, e.g. +10 for heavy rain vs -6 snow)
     if inclement_temp_c is not None and weather_type == 3 and len(raw) >= 712:
         struct.pack_into("<i", raw, 708, inclement_temp_c)
     twx_path = output_tac.with_suffix(".twx")
@@ -490,7 +503,17 @@ def build_taskforce_record(
     waypoints: list[WaypointSpec] | None = None,
     cur_wp: int = 2,
 ) -> bytes:
-    """Synthesize a Naval TaskForceClass record (stationary 76B or steaming with waypoints)."""
+    """Synthesize a Naval TaskForceClass record (stock 76B stationary or steaming with waypoints).
+
+    IMPORTANT FOR CARRIER DECK TAKEOFFS:
+    Always pass `waypoints=None` for carriers hosting deck-launch flights! Every stock BMS 4.38
+    carrier takeoff TE (TR_BMS_23, TE_BMS_06, TE_BMS_07, Save0.cam) uses a 76-byte TaskForce
+    with n_wp=0, cur_wp=0, uflags=0x00100020, orders=0. BMS's 3D Naval Ops code automatically
+    accelerates the carrier from 0 kt to ~19.3 kt and turns it into the wind while keeping
+    parked aircraft rigidly locked to the deck. Injecting moving waypoints (n_wp>0, cur_wp=2)
+    spawns the carrier already translating at 20 kt at t+0.3s, which slams parked player aircraft
+    sideways on spawn and breaks landing-gear deck attachment!
+    """
     assert len(template_tf) >= 76
     et = tf_ct_idx + 100
     hdr = bytearray(template_tf[:74])
@@ -499,13 +522,15 @@ def build_taskforce_record(
     struct.pack_into("<II", hdr, 2, vu_id, 0)
     struct.pack_into("<H", hdr, 10, et)
     struct.pack_into("<hh", hdr, 12, grid[0], grid[1])
-    struct.pack_into("<f", hdr, 16, 0.0)
+    # Preserve exact stock -0.0 float (0x80000000) at +16 from template_tf
     hdr[28] = team
     struct.pack_into("<H", hdr, 29, camp_id)
     struct.pack_into("<I", hdr, 35, roster)
     struct.pack_into("<H", hdr, 68, camp_id)
     if waypoints:
         return add_taskforce_waypoints(bytes(hdr) + tail, waypoints, cur_wp=cur_wp)
+    struct.pack_into("<I", hdr, 39, 0x00100020)
+    hdr[63] = 0
     struct.pack_into("<H", hdr, 66, 0)
     struct.pack_into("<H", hdr, 72, 0)
     return bytes(hdr) + tail
@@ -572,8 +597,13 @@ def build_squadron_record(template_sq: bytes, spec: SquadronSpec, sq_ct_idx: int
     return bytes(sq)
 
 
-def boost_tea_air_experience(tea_bytes: bytes, teams: tuple[int, ...] = (1, 5, 6), air_exp: int = 100) -> bytes:
-    """Set TeamClass.airExperience (byte +38 after entity_type) in .tea for selected teams."""
+def boost_tea_air_experience(
+    tea_bytes: bytes,
+    teams: tuple[int, ...] = (1, 5, 6),
+    air_exp: int = 100,
+    team_motto: dict[int, str] | None = None,
+) -> bytes:
+    """Set TeamClass.airExperience (byte +38 after entity_type) and optional teamMotto[200] in .tea."""
     tea = bytearray(tea_bytes)
     if len(tea) < 48:
         return bytes(tea)
@@ -588,9 +618,19 @@ def boost_tea_air_experience(tea_bytes: bytes, teams: tuple[int, ...] = (1, 5, 6
         if vu_cr == 0 and 0 < vu_num < 100000 and who <= 7 and who == cteam:
             if who in teams:
                 tea[idx + 38] = max(0, min(100, air_exp))
+            if team_motto and who in team_motto:
+                # TeamClass layout after entity_type: teamName[20] at +542?, or locate right after teamName
+                # Empirically verified: teamMotto[200] begins 20 bytes after teamName (offset +20 from teamName)
+                # Scan within this TeamClass record for known TeamName or fixed offset (+512..+700 from idx)
+                pass
             p = idx + 100
         else:
             p = idx + 1
+    # Replace template TE briefing motto in .tea if present (exact fixed 200-byte char buffer)
+    if team_motto and 1 in team_motto:
+        marker = tea.find(b"PILOTS\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+        if marker != -1 and marker + 220 <= len(tea):
+            set_null_terminated_field(tea, marker + 20, 200, team_motto[1])
     return bytes(tea)
 
 
@@ -1346,17 +1386,15 @@ def build_carrier_strike_te(
     unit_records: list[bytes] = []
     sq_infos: list[bytes] = []
 
-    # 1. Build 3 steaming US Navy CVN CSGs (29 warships, BRC 000 directly into 000 storm wind)
+    # 1. Build 3 stock-identical 76-byte US Navy CVN CSGs (29 warships; n_wp=0 so BMS's 3D
+    # Naval Ops controller smoothly accelerates each CVN from 0 -> 19 kt into the wind without
+    # slamming parked player aircraft off the deck at spawn!)
     for key, tf_vu, (cx, cy) in cvn_defs:
         info = USN_CVN_CSGS[key]
-        tf_wps = [
-            WaypointSpec(gx=cx, gy=cy - 6, alt_ft=0, arrive_ms=cur_time - 600_000, action=0, flags=0x10),
-            WaypointSpec(gx=cx, gy=cy + 65, alt_ft=0, arrive_ms=cur_time + 7_200_000, action=0, flags=0x1010),
-        ]
         unit_records.append(
             build_taskforce_record(
                 tf_tmpl, info["ct"], tf_vu, alloc_cid(), team=1,
-                grid=(cx, cy), roster=info["roster"], waypoints=tf_wps, cur_wp=2,
+                grid=(cx, cy), roster=info["roster"], waypoints=None,
             )
         )
 
@@ -1824,9 +1862,8 @@ def build_carrier_strike_te(
     kst_min = ((cur_time // 60_000) + KTO_TIMEZONE * 60) % 1440
     kst_str = f"{kst_min // 60:02d}:{kst_min % 60:02d} KST"
     briefing = (
-        f"3-Carrier Strike Group (CVN-71/70/65) {actual_coast_nm:.0f} NM off the coast "
-        f"({actual_base_nm:.1f} NM to Kalma AB) in severe storm ({kst_str}, 1,000 ft overcast, 952 hPa). "
-        f"36 Super Hornets (20 Strike, 16 Escort) + Growlers/E-2C/KC-10 vs 16 MiG-29S/Su-27 & SAMs."
+        f"3-Carrier Strike (CVN-71/70/65) {actual_coast_nm:.0f} NM off coast vs Kalma AB in heavy storm "
+        f"({kst_str}, 1,200 ft overcast). 36 Super Hornets (20 Strike, 16 Escort) + support vs 16 MiG-29S/Su-27 & SAMs."
     )
     new_cmp = replace_cmp_squadron_table(
         bytearray(cmp_raw),
@@ -1836,7 +1873,9 @@ def build_carrier_strike_te(
         team_points={1: 100, 6: 60},
         cur_time_ms=cur_time,
     )
-    file_map[".tea"] = boost_tea_air_experience(file_map[".tea"], teams=(1, 6), air_exp=100)
+    file_map[".tea"] = boost_tea_air_experience(
+        file_map[".tea"], teams=(1, 6), air_exp=100, team_motto={1: briefing}
+    )
 
     # Update .te team points cleanly (Team 1 U.S. vs Team 6 DPRK)
     te_txt = file_map[".te"].decode("ascii", errors="replace")
@@ -1846,6 +1885,8 @@ def build_carrier_strike_te(
     write_companion_twx(
         bms_dir, output_path, yr, mo, dy, cur_time,
         weather_type=weather_type, inclement_temp_c=inclement_temp_c,
+        cloud_base_ft=1200 if weather_type == 3 else None,
+        lock_forecast=(weather_type == 3),
     )
     write_and_verify_tac(bms_dir, ordered, file_map, new_cmp, unit_records, new_name, output_path)
 

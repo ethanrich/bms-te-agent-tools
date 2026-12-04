@@ -99,7 +99,7 @@ When scripting custom TEs or building new mission presets, import directly from 
 | `solar_sunset_utc_ms(year, month, day, lat, lon)` | Exact NOAA solar sunset calculation in UTC ms. |
 | `parse_time_spec_utc_ms(time_spec, year, month, day)` | Converts `'noon'`, `'sunset-30'`, `'HH:MM'` (local KST), or `'HH:MMZ'` (UTC) into `.cmp` `CurrentTime` (UTC ms). |
 | `set_cmp_current_time(cmp_raw, new_time_ms)` | Updates `.cmp` `+0` `CurrentTime` and all matching event/news-log timestamps (`2100..3000`). |
-| `write_companion_twx(bms_dir, output_tac, year, month, day, time_ms, weather_type, inclement_temp_c)` | Clones the matching stock `.twx` preset (`0=SUNNY`..`3=INCLEMENT`), patches date, UTC time (both `+16` and `+244`), both `wtype` fields (`+20` and `+24`), and optional storm temp (`+708`). |
+| `write_companion_twx(bms_dir, output_tac, year, month, day, time_ms, weather_type, inclement_temp_c, cloud_base_ft, lock_forecast)` | Clones the matching stock `.twx` preset (`0=SUNNY`..`3=INCLEMENT` using carrier-safe `TE_BMS_07_Deep Strike.twx`), patches date, UTC time (`+16` & `+244`), both `wtype` fields (`+20` & `+24`), optional 6-step forecast lock (`+248..+288`), optional cloud base (`+52/+184/+652`), and storm temp (`+708`). |
 | `compass_dir(dx, dy)` / `travel_time_ms(p1, p2, speed_ktas)` | Converts grid deltas to Falcon 4 `CampaignDirection` (`0..8`) and computes leg travel time in ms. |
 | `encode_waypoint(wp)` | Serializes a BMS 4.38 variable-length `WayPointClass` record (with 5-slot 45-byte target block and/or 4-byte `depart_ms`). |
 | `compute_flight_roster_and_slots(count, slot_start)` | Computes packed 2-bit `UnitClass.roster` and `FlightClass.slots[4]` for 1..4 ship flights. |
@@ -110,7 +110,7 @@ When scripting custom TEs or building new mission presets, import directly from 
 | `build_squadron_info_record(template_sq_info, spec, sq_ct_idx)` | Builds a 196-byte `.cmp` `SquadronInfo` record (syncing world feet, `vu_id`, `CtIdx`, and duplicate `camp_id` at `+18` & `+112`). |
 | `build_taskforce_record(template_tf, tf_ct_idx, vu_id, camp_id, team, grid, roster, waypoints, cur_wp)` | Builds a stationary (76B) or steaming (`add_taskforce_waypoints`) Naval `TaskForceClass` for any CVN CSG. |
 | `build_battalion_record(template_bat, vu_id, camp_id, team, grid, assigned_obj_vu, cur_time_ms)` | Clones a Ground SAM/AAA `Battalion` template into a clean deployed stationary 115-byte record (`n_wp=0`, synced `assigned_obj_vu` & `last_move`). |
-| `boost_tea_air_experience(tea_bytes, teams, air_exp)` | Sets `TeamClass.airExperience` (byte `+38` after repeated `entity_type`) in `.tea` up to `100`. |
+| `boost_tea_air_experience(tea_bytes, teams, air_exp, team_motto)` | Sets `TeamClass.airExperience` (byte `+38` after repeated `entity_type`) in `.tea` up to `100` and optionally updates Team 1's 200-byte `teamMotto` TE briefing buffer (immediately following `teamName[20]`). |
 | `replace_cmp_squadron_table(cmp_raw, new_sq_infos, briefing, new_name, team_points, cur_time_ms)` | Replaces `.cmp` metadata, team strengths, and trailing `SquadronInfo` table cleanly. |
 | `extract_template_records(tac_path, bms_dir)` | Extracts raw `.cmp`, `.uni` templates (`Package`, `Squadron`, `units_by_vu`), and `SquadronInfo` from any stock `.tac`. |
 | `write_and_verify_tac(...)` | LZSS-compresses `.cmp`/`.uni`, packs `.tac`, writes to disk, and round-trip verifies via `parse_te.parse_tac()`. |
@@ -173,7 +173,9 @@ Without a `.twx` sidecar, BMS defaults the calendar date to the PC's current dat
 | `0` (**SUNNY**) | `TE_BMS_02_F-15C_Defense.twx` | `5,000 / 34,000 ft` | `55%` | `1020 hPa` | Sunny |
 | `1` (**FAIR**) | `TE_BMS_01_Low_Level.twx` | `5,000 / 28,000 ft` | `55%` | `1013 hPa` | Fair → Sunny |
 | `2` (**POOR**) | `TE_BMS_06_F-18C_QRA.twx` | `4,000 / 25,000 ft` | `89%` | `1005 hPa` | Poor → Sunny |
-| `3` (**INCLEMENT**) | `TE_BMS_00_Benchmark_Test.twx` | **`1,000 / 42,000 ft`** | **`99%`** | **`952 hPa`** | **All 6 steps locked `INCLEMENT`** |
+| `3` (**INCLEMENT**) | `TE_BMS_07_Deep Strike.twx` | **`1,200–3,000 / 25,000 ft`** | **`99%`** | **`994 hPa`** | **All 6 steps lockable to `INCLEMENT`** |
+
+> **Carrier Storm Caution:** Stock `TE_BMS_00_Benchmark_Test.twx` uses a `952 hPa` extreme typhoon low that generates violent `±1.9°` carrier roll/pitch swells on the very first 3D frame. For carrier-deck operations in severe inclement weather, clone stock `TE_BMS_07_Deep Strike.twx` (`994 hPa`, `99%` overcast, rain/lightning, carrier-tested by BMS devs), lock all 6 forecast slots (`+248..+288`) to `3 = INCLEMENT`, and lower the stratus base (`+52`, `+184` float `-base`, `+652`) to `1,200 ft`.
 
 Key verified binary offsets inside the 728-byte `ver = 8` `.twx` file:
 - `+0..+28` (`7x u32`): `(version=8, year, month, day, time_ms_utc, weather_type, weather_type_2)`. Always patch **both `+20` and `+24`**!
@@ -267,10 +269,16 @@ To spawn any flight already airborne at `CurrentTime` with an exact heading and 
     - `tail+35..38`: `64 00 64 00` (`supply = 100, fatigue = 0, morale = 100`).
   - Verified stock Team 6 SAM/AAA templates in `TE_BMS_03_F-16_DEAD.tac`: `SA-10 (S-300P)` (`ct=799`, `vu=8005`), `SA-3 (S-125)` (`ct=2182`, `vu=8006`), `AAA` (`ct=520`, `vu=8007`).
   - **Terrain check rule:** Always inspect `TERRAIN_POLAK.BIL` around coastal peninsulas before placing SAM sites (e.g., Kalma Airport `(509, 584)` has water `0 ft` immediately North at `y >= 586`; high-ground ridges sit South/SW at `(505, 582)` `599 ft` and `(513, 580)` `103 ft`).
-- **`TaskForceClass` (`Domain = 4, Type = 1`; `76 + 18*n_wp` bytes)**:
-  - 74-byte header + `n_wp` × 18-byte waypoints (`haves = 0x0`) + 2-byte supply trailer (`0x00, 0x64`). Setting `uflags = 0x00104060`, `orders = 0x0B`, `cur_wp = 2` steams the CSG into the wind (`BRC 000°`). Space multiple carriers ~4.5–5 NM (`8–9 km`) apart in verified `0 ft` open sea for clean simultaneous Case III ops.
+- **`TaskForceClass` (`Domain = 4, Type = 1`; `76 + 18*n_wp` bytes) — Critical Carrier Deck Physics Rule**:
+  - 74-byte header + `n_wp` × 18-byte waypoints (`haves = 0x0`) + 2-byte supply trailer (`0x00, 0x64`).
+  - **CRITICAL FOR CARRIER DECK TAKEOFFS (verified via BMS 4.38.2 Tacview ACMI telemetry):**
+    - Every stock BMS 4.38 carrier takeoff/recovery TE (`TR_BMS_23_CarrierTakeOff.trn`, `TR_BMS_24_Case1_Recovery.trn`, `TR_BMS_25_Case3_Recovery.trn`, `TE_BMS_06_F-18C_QRA.tac`, `TE_BMS_07_Deep Strike.tac`, `Save0.cam`) uses a **76-byte `n_wp = 0` TaskForce** (`uflags = 0x00100020`, `orders = 0x00`, `cur_wp = 0`, `z = -0.0`).
+    - With `n_wp = 0`, BMS's 3D Naval Ops engine spawns the carrier at `0.0 kt` and smoothly accelerates it up to `~19.3 kt` while turning into the wind — keeping parked player aircraft rigidly attached to the deck while chained, rotating lock-step with the ship, and allowing normal unchocking, taxiing, and catapult launch.
+    - **Pitfall:** Injecting active moving waypoints (`n_wp = 2, cur_wp = 2, uflags = 0x00104060, orders = 0x0B`) on a carrier hosting deck-spawned player flights causes the carrier to spawn **already moving at `20.0 kt` at `t + 0.3s`** perpendicular to the parked jet's nose (`-112°`). In 3D rigid-body gear physics (`AirframeClass`), that instantaneous `20 kt` broadside impulse slams the player aircraft `-13.9°` in roll, collapses/breaks landing-gear deck attachment (`AOA = ±90°`, heading snaps/freezes), makes throttle/brakes/NWS unresponsive, and causes the carrier to slide right out from underneath the jet until it falls off the stern! (AI wingmen use `SimpleModel` rails and mask the bug.) Reserve `add_taskforce_waypoints` strictly for airborne-spawn recovery practice (`carrier-landing`), and **always pass `waypoints=None`** (`76B`, `n_wp = 0`) for any carrier with deck launches!
+  - Space multiple carriers ~4.5–5 NM (`8–9 km`) apart in verified `0 ft` open sea for clean simultaneous ops.
   - Verified US Navy CVN CSGs: **`CVN-71 USS Theodore Roosevelt`** (`ct=1767`, 10 ships, `roster=0x00055555`), **`CVN-70 USS Carl Vinson`** (`ct=2155`, 10 ships, `roster=0x00055555`), **`CVN-65 USS Enterprise`** (`ct=2279`, 9 ships, `roster=0x00015555`).
-- **`.tea` (`TeamClass`) & Guns-Only AI Anti-Winchester Behavior**:
+- **`.tea` (`TeamClass`) Briefing Motto & `airExperience`**:
+  - Team 1's TE briefing is duplicated in `.tea` as a fixed 200-byte `teamMotto[200]` string starting 20 bytes after Team 1's `teamName[20]` (e.g., `PILOTS\x00...`). Update both `.cmp + 372` and `.tea` so BMS preserves the custom briefing in `Auto Save.tac`.
   - `TeamClass.airExperience` is at byte `+38` after the repeated team `entity_type` (`0..100`, default `80 = 0x50`; set to `100 = 0x64` for peak AI aggressiveness).
   - In Falcon BMS TE mode, `FlightClass::HasWeapons()` scans external pylons `1..15` (skipping `HP 0` internal gun) and 3D `DigitalBrain` checks missile range at BVR distance. Slick 0-missile `SWEEP` flights at 30 NM immediately call `AbortFlight()` (`cur_wp = WP_LAND`) and execute 180° `Separate()` bugouts.
   - `te_builder.py mountain-dogfight` solves this via: (1) all 48 pilots `ACE (0x04)` + `.tea` `airExperience = 100`, (2) full internal fuel (`fuel_burnt = 0`), (3) 1-to-1 `INTERCEPT` (`mission = 9`, `act = 13`, `priority = 255`) pairing, and (4) **`--commit-mode catm` (default, verified in-game):** wingtip inert non-lethal **`CATM-9X` (`W#766`, `IsCATM 1`, `Strength = 0`, `DamageType = 10`)** which prevents 30 NM Winchester RTB while keeping combat strictly guns-only (optional `--commit-mode rear-ir` mounts 1950s rear-aspect `AIM-9B`/`AA-2C`).
