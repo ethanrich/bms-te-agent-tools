@@ -15,6 +15,7 @@ custom Falcon BMS 4.38 KTO Tactical Engagements with:
 CLI Presets:
     python te_builder.py carrier-landing --name TE_Super_Hornet_Carrier_Landing
     python te_builder.py mountain-dogfight --name TE_24v24_Mountain_Guns_Only
+    python te_builder.py carrier-strike --name TE_3Carrier_Coastal_Strike
 """
 
 import argparse
@@ -135,24 +136,43 @@ def write_companion_twx(
     day: int,
     time_ms: int,
     weather_type: int = 0,
+    inclement_temp_c: int | None = None,
 ):
     """Write a companion .twx weather/date sidecar (ver=8) so BMS locks exact date & weather.
 
     weather_type: 0 = SUNNY, 1 = FAIR, 2 = POOR, 3 = INCLEMENT.
+    Selects a matching stock BMS 4.38 .twx template so cloud bases/tops, density,
+    barometric pressure, wind layers, and 5-step forecast slots genuinely match the
+    requested weather severity (e.g. wtype=3 clones stock TE_BMS_00_Benchmark_Test.twx:
+    1,000 ft overcast ceiling, 42,000-45,000 ft storm tops, 99% cover, 952 hPa cyclone,
+    all 5 forecast periods locked to INCLEMENT, North 000 wind).
     """
-    tmpl_twx = bms_dir / "Data" / "Campaign" / "TE_BMS_01_Low_Level.twx"
+    camp_dir = bms_dir / "Data" / "Campaign"
+    tmpl_by_wtype = {
+        0: camp_dir / "TE_BMS_02_F-15C_Defense.twx",
+        1: camp_dir / "TE_BMS_01_Low_Level.twx",
+        2: camp_dir / "TE_BMS_06_F-18C_QRA.twx",
+        3: camp_dir / "TE_BMS_00_Benchmark_Test.twx",
+    }
+    tmpl_twx = tmpl_by_wtype.get(weather_type, camp_dir / "TE_BMS_01_Low_Level.twx")
+    if not tmpl_twx.exists():
+        tmpl_twx = camp_dir / "TE_BMS_01_Low_Level.twx"
     raw = bytearray(tmpl_twx.read_bytes())
     old_t = struct.unpack_from("<I", raw, 16)[0]
-    struct.pack_into("<6I", raw, 0, 8, year, month, day, time_ms, weather_type)
-    # Patch any secondary occurrence of old_t in the 728-byte weather struct
+    # Patch header: version=8, year, month, day, time_ms_utc, wtype (+20), wtype2 (+24)
+    struct.pack_into("<7I", raw, 0, 8, year, month, day, time_ms, weather_type, weather_type)
+    # Patch any secondary occurrence of old_t in the 728-byte weather struct (e.g. +244)
     old_pat = struct.pack("<I", old_t)
-    pos = 24
+    pos = 28
     while True:
         idx = raw.find(old_pat, pos)
         if idx == -1:
             break
         struct.pack_into("<I", raw, idx, time_ms)
         pos = idx + 4
+    # Optional temperature override for INCLEMENT (+708 = temps[3] in deg C, e.g. +8 for heavy rain vs -6 snow)
+    if inclement_temp_c is not None and weather_type == 3 and len(raw) >= 712:
+        struct.pack_into("<i", raw, 708, inclement_temp_c)
     twx_path = output_tac.with_suffix(".twx")
     twx_path.write_bytes(bytes(raw))
     return twx_path
@@ -177,17 +197,28 @@ CALLSIGNS = {
     "Lobo": 117,
     "Hunter": 122,
     "Fury": 130,
+    "Texaco": 143,
     "Chalice": 145,
+    "Sentry": 146,
+    "Magic": 148,
     "Shark": 158,
 }
 
-# Verified KTO static airbases from Te_New_Nt.tac (matching team owners)
+# Verified KTO static airbases from Te_New_Nt.tac + CampObjData.XML (matching team owners)
 KTO_AIRBASES = {
     "Osan": {"vu": 1395, "grid": (469, 354), "team": 1, "name": "Osan AB (RKSO)"},
     "Gunsan": {"vu": 998, "grid": (432, 224), "team": 1, "name": "Gunsan AB (RKJK)"},
     "Gangneung": {"vu": 934, "grid": (638, 429), "team": 2, "name": "Gangneung AB (RKNN)"},
     "Sunan": {"vu": 1202, "grid": (353, 593), "team": 6, "name": "Sunan Intl Airport (ZKPY)"},
     "Kuum-Ni": {"vu": 1432, "grid": (546, 552), "team": 6, "name": "Kuum-Ni Airbase"},
+    "Kalma": {"vu": 967, "grid": (509, 584), "team": 6, "name": "Kalma Airport (ZKWS)"},
+}
+
+# Verified Falcon BMS 4.38 US Navy CVN Carrier Strike Group TaskForce CtIdx & full-strength ship rosters
+USN_CVN_CSGS = {
+    "CVN-71": {"ct": 1767, "roster": 0x00055555, "name": "USS Theodore Roosevelt (CVN-71)"},
+    "CVN-70": {"ct": 2155, "roster": 0x00055555, "name": "USS Carl Vinson (CVN-70)"},
+    "CVN-65": {"ct": 2279, "roster": 0x00015555, "name": "USS Enterprise (CVN-65)"},
 }
 
 
@@ -389,23 +420,132 @@ def build_flight_record(
     return bytes(hdr) + wp_bytes + post_wp + lo_bytes + pre_pkg + bytes(tail)
 
 
+def build_multi_flight_package_record(
+    template_pkg: bytes,
+    pkg_vu: int,
+    pkg_camp_id: int,
+    team: int,
+    flight_vus: list[int],
+    mission: int,
+    target_grid: tuple[int, int],
+    target_vu: int,
+    tot_ms: int,
+) -> bytes:
+    """Create a final PackageClass record (74 + 1 + n_el*8 + 72 bytes) for 1..N flights.
+
+    Verified BMS 4.38 tail72 offsets (immediately after element VU_ID list):
+      +45 (u8)  : primary mission type
+      +49 (2xI) : primary target VU_ID (num, creator)
+      +57 (2xI) : secondary/request target VU_ID (num, creator)
+      +65 (u32) : package TOT (ms)
+      +69..71   : 00 ff 00 trailer
+    """
+    assert len(template_pkg) == 155, f"Expected 155-byte package template, got {len(template_pkg)}"
+    assert len(flight_vus) >= 1
+    hdr = bytearray(template_pkg[:74])
+    struct.pack_into("<II", hdr, 2, pkg_vu, 0)
+    struct.pack_into("<hh", hdr, 12, target_grid[0], target_grid[1])
+    hdr[28] = team
+    struct.pack_into("<H", hdr, 29, pkg_camp_id)
+    struct.pack_into("<H", hdr, 68, pkg_camp_id)
+
+    elems = bytearray([len(flight_vus)])
+    for fvu in flight_vus:
+        elems.extend(struct.pack("<II", fvu, 0))
+
+    tail = bytearray(template_pkg[83:155])
+    assert len(tail) == 72
+    tail[45] = mission
+    struct.pack_into("<II", tail, 49, target_vu, 0)
+    struct.pack_into("<II", tail, 57, target_vu, 0)
+    struct.pack_into("<I", tail, 65, tot_ms)
+    tail[69:72] = b"\x00\xff\x00"
+    return bytes(hdr) + bytes(elems) + bytes(tail)
+
+
 def build_package_record(template_pkg: bytes, spec: FlightSpec, cur_time_ms: int) -> bytes:
     """Create a 155-byte single-element PackageClass record from a 155-byte template."""
-    assert len(template_pkg) == 155, f"Expected 155-byte package template, got {len(template_pkg)}"
-    pkg = bytearray(template_pkg)
-    struct.pack_into("<II", pkg, 2, spec.pkg_vu, 0)
-    tgt_x, tgt_y = spec.pkg_target_grid if spec.pkg_target_grid != (0, 0) else spec.spawn_grid
-    struct.pack_into("<hh", pkg, 12, tgt_x, tgt_y)
-    pkg[28] = spec.team
-    struct.pack_into("<H", pkg, 29, spec.pkg_camp_id)
-    struct.pack_into("<H", pkg, 68, spec.pkg_camp_id)
-    pkg[74] = 1  # 1 flight element
-    struct.pack_into("<II", pkg, 75, spec.vu_id, 0)
-    pkg[131] = spec.mission
-    struct.pack_into("<II", pkg, 135, spec.pkg_target_vu, 0)
-    struct.pack_into("<II", pkg, 143, spec.pkg_target_vu, 0)
-    struct.pack_into("<I", pkg, 151, spec.tot_ms or cur_time_ms)
-    return bytes(pkg)
+    tgt_grid = spec.pkg_target_grid if spec.pkg_target_grid != (0, 0) else spec.spawn_grid
+    return build_multi_flight_package_record(
+        template_pkg=template_pkg,
+        pkg_vu=spec.pkg_vu,
+        pkg_camp_id=spec.pkg_camp_id,
+        team=spec.team,
+        flight_vus=[spec.vu_id],
+        mission=spec.mission,
+        target_grid=tgt_grid,
+        target_vu=spec.pkg_target_vu,
+        tot_ms=spec.tot_ms or cur_time_ms,
+    )
+
+
+def build_taskforce_record(
+    template_tf: bytes,
+    tf_ct_idx: int,
+    vu_id: int,
+    camp_id: int,
+    team: int,
+    grid: tuple[int, int],
+    roster: int,
+    waypoints: list[WaypointSpec] | None = None,
+    cur_wp: int = 2,
+) -> bytes:
+    """Synthesize a Naval TaskForceClass record (stationary 76B or steaming with waypoints)."""
+    assert len(template_tf) >= 76
+    et = tf_ct_idx + 100
+    hdr = bytearray(template_tf[:74])
+    tail = template_tf[-2:]
+    struct.pack_into("<H", hdr, 0, et)
+    struct.pack_into("<II", hdr, 2, vu_id, 0)
+    struct.pack_into("<H", hdr, 10, et)
+    struct.pack_into("<hh", hdr, 12, grid[0], grid[1])
+    struct.pack_into("<f", hdr, 16, 0.0)
+    hdr[28] = team
+    struct.pack_into("<H", hdr, 29, camp_id)
+    struct.pack_into("<I", hdr, 35, roster)
+    struct.pack_into("<H", hdr, 68, camp_id)
+    if waypoints:
+        return add_taskforce_waypoints(bytes(hdr) + tail, waypoints, cur_wp=cur_wp)
+    struct.pack_into("<H", hdr, 66, 0)
+    struct.pack_into("<H", hdr, 72, 0)
+    return bytes(hdr) + tail
+
+
+def build_battalion_record(
+    template_bat: bytes,
+    vu_id: int,
+    camp_id: int,
+    team: int,
+    grid: tuple[int, int],
+    assigned_obj_vu: int,
+    cur_time_ms: int,
+) -> bytes:
+    """Clone a ground Battalion (SAM/AAA) template into a deployed stationary 115-byte record."""
+    n_wp_old = struct.unpack_from("<H", template_bat, 72)[0]
+    wp_pos = 74
+    for _ in range(n_wp_old):
+        hv = template_bat[wp_pos]
+        wp_pos += 18
+        if hv & 0x02:
+            wp_pos += 45
+        if hv & 0x01:
+            wp_pos += 4
+    tail = bytearray(template_bat[wp_pos:])
+    assert len(tail) == 41, f"Expected 41-byte Battalion tail, got {len(tail)}"
+
+    hdr = bytearray(template_bat[:74])
+    struct.pack_into("<II", hdr, 2, vu_id, 0)
+    struct.pack_into("<hh", hdr, 12, grid[0], grid[1])
+    struct.pack_into("<f", hdr, 16, 0.0)
+    hdr[28] = team
+    struct.pack_into("<H", hdr, 29, camp_id)
+    struct.pack_into("<H", hdr, 66, 0)  # cur_wp = 0 (deployed stationary)
+    struct.pack_into("<H", hdr, 68, camp_id)
+    struct.pack_into("<H", hdr, 72, 0)  # n_wp = 0
+
+    struct.pack_into("<II", tail, 3, assigned_obj_vu, 0)
+    struct.pack_into("<I", tail, 11, cur_time_ms)
+    return bytes(hdr) + bytes(tail)
 
 
 def build_squadron_record(template_sq: bytes, spec: SquadronSpec, sq_ct_idx: int) -> bytes:
@@ -508,7 +648,7 @@ def replace_cmp_squadron_table(
     # Must check n_sq >= 1 first (bytes -19..-17 inside a SquadronInfo tail are 0x0000!).
     trailer = bytes(cmp_raw[-17:])
     table_start = None
-    for n_sq in range(1, 32):
+    for n_sq in range(1, 64):
         off = len(cmp_raw) - 17 - 2 - n_sq * 196
         if off > 15000 and struct.unpack_from("<H", cmp_raw, off)[0] == n_sq:
             first_vu = struct.unpack_from("<I", cmp_raw, off + 2 + 8)[0]
@@ -535,11 +675,13 @@ def extract_template_records(tac_path: Path, bms_dir: Path):
 
     # Grab first 196-byte SquadronInfo record from .cmp
     sq_info_tmpl = None
-    for n_sq in range(1, 32):
+    for n_sq in range(1, 64):
         off = len(cmp_raw) - 17 - 2 - n_sq * 196
         if off > 15000 and struct.unpack_from("<H", cmp_raw, off)[0] == n_sq:
-            sq_info_tmpl = cmp_raw[off + 2 : off + 2 + 196]
-            break
+            first_vu = struct.unpack_from("<I", cmp_raw, off + 2 + 8)[0]
+            if 1000 <= first_vu < 1_000_000:
+                sq_info_tmpl = cmp_raw[off + 2 : off + 2 + 196]
+                break
 
     _, _, uni_usize = struct.unpack_from("<IHI", file_map[".uni"], 0)
     uni_raw = parse_te.f4_lzss_expand(file_map[".uni"][10:], uni_usize)
@@ -741,6 +883,7 @@ def build_carrier_landing_te(
     unit_records = [csg_record, sag_record, pkg_rec, sq_rec, fl_rec]
     write_companion_twx(bms_dir, output_path, yr, mo, dy, cur_time, weather_type=weather_type)
     write_and_verify_tac(bms_dir, ordered, file_map, new_cmp, unit_records, new_name, output_path)
+
 
 
 # ---------------------------------------------------------------------------
@@ -1023,6 +1166,690 @@ def build_mountain_dogfight_te(
     write_and_verify_tac(bms_dir, ordered, file_map, new_cmp, unit_records, new_name, output_path)
 
 
+# ---------------------------------------------------------------------------
+# Preset 3: 3-Carrier 80 NM Coastal Airbase Strike (Very Inclement Weather)
+# ---------------------------------------------------------------------------
+
+def build_carrier_strike_te(
+    bms_dir: Path,
+    new_name: str,
+    output_path: Path,
+    distance_nm: float = 80.0,
+    time_spec: str = "11:00",
+    date_str: str = "2025-10-15",
+    weather_type: int = 3,
+    inclement_temp_c: int = 8,
+):
+    """Build a massive 3-carrier (CVN-71, CVN-70, CVN-65) 80 NM coastal base strike TE.
+
+    - 3 US Navy CVN Carrier Strike Groups (29 warships) steaming North (BRC 000) directly
+      into a 000 storm gale in verified 0 ft open Sea of Japan, 80 NM East of the coast.
+    - 36 Super Hornets (24x F/A-18E + 12x F/A-18F) across all 3 carriers — 100% fragged
+      strictly as either Strike on Kalma Airport (ZKWS) or Air-to-Air Escort.
+    - Full carrier support wing: 4x EA-18G Growlers (SEAD Strike + Standoff ECM),
+      2x E-2C Hawkeyes (airborne AWACS), 2x MH-60R Seahawks (plane guard), and
+      1x KC-10 Extender (airborne drogue+boom Tanker with A/A TACAN).
+    - Defending coastal base forces at Kalma Airport (ZKWS): 16x DPRK fighters
+      (8x MiG-29S + 8x Su-27 split between airborne coastal BARCAP & runway QRA scrambles)
+      plus coastal SA-10, SA-3, and AAA Air Defense Battalions.
+    - Very inclement weather (wtype=3 locked across all 5 forecast slots, 1,000 ft overcast
+      ceiling, 42,000-45,000 ft storm tops, 99% cloud cover, 952 hPa cyclonic storm).
+    """
+    dead_tmpl = bms_dir / "Data" / "Campaign" / "TE_BMS_03_F-16_DEAD.tac"
+    qra_tmpl = bms_dir / "Data" / "Campaign" / "TE_BMS_06_F-18C_QRA.tac"
+
+    ordered, file_map, cmp_raw, _, sq_info_tmpl, pkg_tmpl, sq_tmpl, dead_units = extract_template_records(
+        dead_tmpl, bms_dir
+    )
+    _, _, _, _, _, _, _, qra_units = extract_template_records(qra_tmpl, bms_dir)
+    tf_tmpl = qra_units[8005]        # 76-byte stationary CVN TaskForceClass template
+    sa10_tmpl = dead_units[8005]     # Team 6 SA-10 (S-300P) Battalion
+    sa3_tmpl = dead_units[8006]      # Team 6 SA-3 (S-125) Battalion
+    aaa_tmpl = dead_units[8007]      # Team 6 AAA Battalion
+
+    yr, mo, dy = (int(p) for p in date_str.split("-"))
+    cur_time = parse_time_spec_utc_ms(time_spec, yr, mo, dy, lat_deg=39.17, lon_deg=127.49)
+    _, _, _, wcd = parse_te.load_bms_db(bms_dir)
+    wld = load_wld(bms_dir, wcd)
+
+    # Resolve all aircraft types & validate every loadout against Falcon4_WLD.xml
+    ac_types = ("F/A-18E", "F/A-18F", "EA-18G", "E-2C", "MH-60R", "KC-10", "MiG-29S", "Su-27")
+    ac_db = {}
+    for nm in ac_types:
+        fl_ct, sq_ct = resolve_exact_aircraft(bms_dir, nm)
+        fuel_w = get_aircraft_fuel_weight(bms_dir, nm) or 10000
+        ac_db[nm] = (fl_ct, sq_ct, fuel_w)
+
+    # Verified all-weather Strike & Escort loadouts (GPS JDAM / JSOW-C ideal for heavy overcast!)
+    lo_rhino_jdam_he = {
+        0: (492, 40),   # 20mm M61
+        1: (176, 1),    # AIM-9X
+        2: (159, 1),    # AIM-120C
+        3: (297, 1),    # GBU-31(v)2/B /HE (2000 lb JDAM)
+        4: (304, 2),    # 2x GBU-38/B /HE (500 lb JDAM)
+        5: (192, 1),    # AN/ASQ-228 ATFLIR
+        6: (99, 1),     # Tank 480gal
+        7: (159, 1),    # AIM-120C
+        8: (304, 2),    # 2x GBU-38/B /HE
+        9: (297, 1),    # GBU-31(v)2/B /HE
+        10: (159, 1),   # AIM-120C
+        11: (176, 1),   # AIM-9X
+    }
+    lo_rhino_jdam_ap = {**lo_rhino_jdam_he, 3: (299, 1), 9: (299, 1)}  # GBU-31(v)4/B /AP penetrator
+    lo_rhino_jsow = {**lo_rhino_jdam_he, 3: (141, 1), 9: (141, 1)}     # AGM-154C JSOW-C standoff
+    lo_rhino_escort = {
+        0: (492, 40),   # 20mm M61
+        1: (176, 1),    # AIM-9X
+        2: (159, 1),    # AIM-120C
+        3: (159, 2),    # 2x AIM-120C
+        4: (159, 2),    # 2x AIM-120C
+        5: (192, 1),    # AN/ASQ-228 ATFLIR
+        6: (99, 1),     # Tank 480gal
+        7: (159, 1),    # AIM-120C
+        8: (159, 2),    # 2x AIM-120C
+        9: (159, 2),    # 2x AIM-120C
+        10: (159, 1),   # AIM-120C
+        11: (176, 1),   # AIM-9X
+    }
+    lo_growler_sead = {
+        1: (157, 1),    # AGM-88 HARM
+        2: (190, 1),    # AN/ALQ-99
+        3: (99, 1),     # Tank 480gal
+        4: (159, 1),    # AIM-120C
+        5: (99, 1),     # Tank 480gal
+        6: (159, 1),    # AIM-120C
+        7: (99, 1),     # Tank 480gal
+        8: (190, 1),    # AN/ALQ-99
+        9: (157, 1),    # AGM-88 HARM
+    }
+    lo_growler_ecm = {
+        1: (157, 1),    # AGM-88 HARM
+        2: (190, 1),    # AN/ALQ-99
+        3: (99, 1),     # Tank 480gal
+        4: (159, 1),    # AIM-120C
+        5: (190, 1),    # AN/ALQ-99
+        6: (159, 1),    # AIM-120C
+        7: (99, 1),     # Tank 480gal
+        8: (190, 1),    # AN/ALQ-99
+        9: (157, 1),    # AGM-88 HARM
+    }
+    lo_mh60r = {
+        1: (349, 1),    # Mk-50
+        2: (131, 4),    # 4x AGM-114 Hellfire
+        3: (349, 1),    # Mk-50
+    }
+    lo_mig29s = {
+        0: (511, 15),   # 30mm GSH-30-1
+        1: (119, 1),    # AA-11 (R-73)
+        2: (120, 1),    # AA-12 (R-77)
+        3: (120, 1),    # AA-12 (R-77)
+        4: (378, 1),    # PTB-1500
+        5: (120, 1),    # AA-12 (R-77)
+        6: (120, 1),    # AA-12 (R-77)
+        7: (119, 1),    # AA-11 (R-73)
+    }
+    lo_su27 = {
+        0: (511, 15),   # 30mm GSH-30-1
+        1: (436, 1),    # Sorbtsiya ECM Pod
+        2: (119, 1),    # AA-11 (R-73)
+        3: (117, 1),    # AA-10C (R-27ER)
+        4: (120, 1),    # AA-12 (R-77)
+        5: (120, 2),    # 2x AA-12 (R-77)
+        6: (120, 1),    # AA-12 (R-77)
+        7: (117, 1),    # AA-10C (R-27ER)
+        8: (119, 1),    # AA-11 (R-73)
+        9: (436, 1),    # Sorbtsiya ECM Pod
+    }
+
+    for ac_nm, lo in (
+        ("F/A-18E", lo_rhino_jdam_he),
+        ("F/A-18E", lo_rhino_jsow),
+        ("F/A-18E", lo_rhino_escort),
+        ("F/A-18F", lo_rhino_jdam_he),
+        ("F/A-18F", lo_rhino_jdam_ap),
+        ("F/A-18F", lo_rhino_escort),
+        ("EA-18G", lo_growler_sead),
+        ("EA-18G", lo_growler_ecm),
+        ("MH-60R", lo_mh60r),
+        ("MiG-29S", lo_mig29s),
+        ("Su-27", lo_su27),
+    ):
+        validate_loadout(bms_dir, ac_nm, lo, wcd, wld)
+
+    # Geometry: Coastal Target Kalma Airport (ZKWS) at (509, 584), coastline at (512, 584)
+    kalma = KTO_AIRBASES["Kalma"]
+    kalma_vu = kalma["vu"]
+    kalma_grid = kalma["grid"]
+    coast_x = 512
+    divert = KTO_AIRBASES["Gangneung"]
+    divert_vu = divert["vu"]
+    divert_grid = divert["grid"]
+
+    dist_km = max(50, int(round(distance_nm / KM_TO_NM)))  # 80.0 NM -> 148 km
+    flag_x, flag_y = coast_x + dist_km, kalma_grid[1]      # (660, 584) = 79.9 NM East of coast
+    actual_coast_nm = (flag_x - coast_x) * KM_TO_NM
+    actual_base_nm = (flag_x - kalma_grid[0]) * KM_TO_NM
+
+    cvn_defs = [
+        ("CVN-71", 8005, (flag_x, flag_y)),           # Center Flagship (660, 584)
+        ("CVN-70", 8006, (flag_x + 3, flag_y + 8)),   # 4.6 NM NNE (663, 592)
+        ("CVN-65", 8007, (flag_x + 3, flag_y - 8)),   # 4.6 NM SSE (663, 576)
+    ]
+
+    next_cid = 7001
+    def alloc_cid():
+        nonlocal next_cid
+        c = next_cid
+        next_cid += 1
+        return c
+
+    unit_records: list[bytes] = []
+    sq_infos: list[bytes] = []
+
+    # 1. Build 3 steaming US Navy CVN CSGs (29 warships, BRC 000 directly into 000 storm wind)
+    for key, tf_vu, (cx, cy) in cvn_defs:
+        info = USN_CVN_CSGS[key]
+        tf_wps = [
+            WaypointSpec(gx=cx, gy=cy - 6, alt_ft=0, arrive_ms=cur_time - 600_000, action=0, flags=0x10),
+            WaypointSpec(gx=cx, gy=cy + 65, alt_ft=0, arrive_ms=cur_time + 7_200_000, action=0, flags=0x1010),
+        ]
+        unit_records.append(
+            build_taskforce_record(
+                tf_tmpl, info["ct"], tf_vu, alloc_cid(), team=1,
+                grid=(cx, cy), roster=info["roster"], waypoints=tf_wps, cur_wp=2,
+            )
+        )
+
+    # 2. Build 3 Defending Coastal DPRK Air Defense Battalions around Kalma Airport (verified land elevations)
+    sa10_vu, sa3_vu, aaa_vu = 8008, 8009, 8010
+    unit_records.append(build_battalion_record(sa10_tmpl, sa10_vu, alloc_cid(), 6, (505, 582), kalma_vu, cur_time))
+    unit_records.append(build_battalion_record(sa3_tmpl, sa3_vu, alloc_cid(), 6, (513, 580), kalma_vu, cur_time))
+    unit_records.append(build_battalion_record(aaa_tmpl, aaa_vu, alloc_cid(), 6, kalma_grid, kalma_vu, cur_time))
+
+    # 3. Build 11 Squadrons (9 Blue Carrier/Support + 2 Red Coastal Defenders; all ACE pilots, specialty=0)
+    cvn71_g, cvn70_g, cvn65_g = cvn_defs[0][2], cvn_defs[1][2], cvn_defs[2][2]
+    sq_specs = {
+        "cvn71_f18e": SquadronSpec(8011, alloc_cid(), 1, "F/A-18E", 8005, cvn71_g, "CVN-71 (VFA-31) - F/A-18E", roster=0x0000AAAA, strength=16, specialty=0, pilot_skill=4),
+        "cvn71_ea18g": SquadronSpec(8012, alloc_cid(), 1, "EA-18G", 8005, cvn71_g, "CVN-71 (VAQ-132) - EA-18G", roster=0x000000AA, strength=6, specialty=0, pilot_skill=4),
+        "cvn71_e2c": SquadronSpec(8013, alloc_cid(), 1, "E-2C", 8005, cvn71_g, "CVN-71 (VAW-124) - E-2C", roster=0x00000055, strength=4, specialty=0, pilot_skill=4),
+        "cvn70_f18e": SquadronSpec(8014, alloc_cid(), 1, "F/A-18E", 8006, cvn70_g, "CVN-70 (VFA-113) - F/A-18E", roster=0x0000AAAA, strength=16, specialty=0, pilot_skill=4),
+        "cvn70_ea18g": SquadronSpec(8015, alloc_cid(), 1, "EA-18G", 8006, cvn70_g, "CVN-70 (VAQ-136) - EA-18G", roster=0x000000AA, strength=6, specialty=0, pilot_skill=4),
+        "cvn70_mh60r": SquadronSpec(8016, alloc_cid(), 1, "MH-60R", 8006, cvn70_g, "CVN-70 (HSM-78) - MH-60R", roster=0x000000AA, strength=6, specialty=0, pilot_skill=4),
+        "cvn65_f18f": SquadronSpec(8017, alloc_cid(), 1, "F/A-18F", 8007, cvn65_g, "CVN-65 (VFA-103) - F/A-18F", roster=0x0000AAAA, strength=16, specialty=0, pilot_skill=4),
+        "cvn65_e2c": SquadronSpec(8018, alloc_cid(), 1, "E-2C", 8007, cvn65_g, "CVN-65 (VAW-123) - E-2C", roster=0x00000055, strength=4, specialty=0, pilot_skill=4),
+        "tanker_kc10": SquadronSpec(8019, alloc_cid(), 1, "KC-10", divert_vu, divert_grid, "Gangneung AB - KC-10", roster=0x00000055, strength=4, specialty=0, pilot_skill=4),
+        "kalma_mig29": SquadronSpec(8020, alloc_cid(), 6, "MiG-29S", kalma_vu, kalma_grid, "Kalma Airport (ZKWS) - MiG-29S", roster=0x0000AAAA, strength=16, specialty=0, pilot_skill=4),
+        "kalma_su27": SquadronSpec(8021, alloc_cid(), 6, "Su-27", kalma_vu, kalma_grid, "Kalma Airport (ZKWS) - Su-27", roster=0x0000AAAA, strength=16, specialty=0, pilot_skill=4),
+    }
+    for sq in sq_specs.values():
+        _, sq_ct, _ = ac_db[sq.aircraft]
+        unit_records.append(build_squadron_record(sq_tmpl, sq, sq_ct))
+        sq_infos.append(build_squadron_info_record(sq_info_tmpl, sq, sq_ct))
+
+    # Helper builders for carrier Strike / Escort / SEAD / ECM and airborne support / CAP flights
+    next_fl_vu = 20006
+    next_pkg_vu = 12006
+    def alloc_fl_vu():
+        nonlocal next_fl_vu
+        v = next_fl_vu
+        next_fl_vu += 1
+        return v
+    def alloc_pkg_vu():
+        nonlocal next_pkg_vu
+        v = next_pkg_vu
+        next_pkg_vu += 1
+        return v
+
+    def make_carrier_combat_flight(
+        fl_vu: int,
+        pkg_vu: int,
+        pkg_cid: int,
+        sq: SquadronSpec,
+        count: int,
+        slot_start: int,
+        mission: int,
+        cs_name: str,
+        cs_num: int,
+        loadout: dict[int, tuple[int, int]],
+        takeoff_offset_min: float,
+        lane_dy: int,
+        cruise_alt_ft: int,
+        target_grid: tuple[int, int],
+        target_vu: int | None,
+        target_bldg: int,
+        target_act: int,
+        route_act: int,
+        target_flags: int,
+        speed_ktas: float = 420.0,
+        loiter_min: float = 0.0,
+    ) -> tuple[FlightSpec, int]:
+        cx, cy = sq.airbase_grid
+        t_to = cur_time + int(round(takeoff_offset_min * 60_000))
+        climb_pt = (cx - 32, cy + lane_dy)
+        ip_pt = (coast_x + 30, kalma_grid[1] + lane_dy)  # ~16 NM offshore IP
+        egr_pt = (cx - 58, cy + lane_dy)
+        marshal_pt = (cx, cy - 12)
+
+        t_climb = t_to + travel_time_ms((cx, cy), climb_pt, speed_ktas * 0.85) + 90_000
+        t_ip = t_climb + travel_time_ms(climb_pt, ip_pt, speed_ktas)
+        t_tgt = t_ip + travel_time_ms(ip_pt, target_grid, speed_ktas)
+        t_dep = t_tgt + int(round(loiter_min * 60_000)) if loiter_min > 0 else None
+        t_egr_base = t_dep if t_dep is not None else t_tgt
+        t_egr = t_egr_base + travel_time_ms(target_grid, egr_pt, speed_ktas)
+        t_mar = t_egr + travel_time_ms(egr_pt, marshal_pt, speed_ktas * 0.85)
+        t_land = t_mar + travel_time_ms(marshal_pt, (cx, cy), 250.0)
+
+        wps = [
+            # WP1 (*Current*): Carrier Catapult Takeoff
+            WaypointSpec(
+                gx=cx, gy=cy, alt_ft=0, arrive_ms=t_to,
+                action=1, route_action=0, formation=0x41, flags=0x104080, target_vu=sq.airbase_vu,
+            ),
+            # WP2: Climb / Push West across Sea of Japan
+            WaypointSpec(
+                gx=climb_pt[0], gy=climb_pt[1], alt_ft=cruise_alt_ft, arrive_ms=t_climb,
+                action=0, route_action=route_act, formation=0x80, flags=0x0,
+            ),
+            # WP3: Coastal Ingress / IP (~16 NM offshore)
+            WaypointSpec(
+                gx=ip_pt[0], gy=ip_pt[1], alt_ft=cruise_alt_ft, arrive_ms=t_ip,
+                action=0, route_action=route_act, formation=0x80, flags=0x102008,
+            ),
+            # WP4: Target / Combat Action over Kalma Airport
+            WaypointSpec(
+                gx=target_grid[0], gy=target_grid[1], alt_ft=cruise_alt_ft, arrive_ms=t_tgt,
+                depart_ms=t_dep,
+                action=target_act, route_action=route_act, formation=0x80,
+                flags=target_flags, target_vu=target_vu, target_building=target_bldg,
+            ),
+            # WP5: Egress East over Sea of Japan
+            WaypointSpec(
+                gx=egr_pt[0], gy=egr_pt[1], alt_ft=cruise_alt_ft + 2000, arrive_ms=t_egr,
+                action=3, route_action=0, formation=0x41, flags=0x202802,
+            ),
+            # WP6: Case III Carrier Marshal South of Boat
+            WaypointSpec(
+                gx=marshal_pt[0], gy=marshal_pt[1], alt_ft=8000, arrive_ms=t_mar,
+                action=0, route_action=0, formation=0x41, flags=0x202800,
+            ),
+            # WP7: Carrier Recovery (Home CVN)
+            WaypointSpec(
+                gx=cx, gy=cy, alt_ft=0, arrive_ms=t_land,
+                action=7, route_action=0, formation=0x41, flags=0x202900, target_vu=sq.airbase_vu,
+            ),
+            # WP8: Alternate Divert -> Gangneung AB (RKNN)
+            WaypointSpec(
+                gx=divert_grid[0], gy=divert_grid[1], alt_ft=0, arrive_ms=t_land,
+                action=7, route_action=7, formation=0x41, flags=0x0D00, target_vu=divert_vu,
+            ),
+        ]
+
+        fl = FlightSpec(
+            vu_id=fl_vu,
+            camp_id=alloc_cid(),
+            pkg_vu=pkg_vu,
+            pkg_camp_id=pkg_cid,
+            sq_vu=sq.vu_id,
+            team=1,
+            aircraft=sq.aircraft,
+            count=count,
+            slot_start=slot_start,
+            spawn_grid=(cx, cy),
+            spawn_alt_ft=0,
+            cur_wp=1,
+            mission=mission,
+            last_dir=8,  # On carrier deck
+            callsign_id=CALLSIGNS[cs_name],
+            callsign_num=cs_num,
+            loadout=loadout,
+            waypoints=wps,
+            fuel_burnt=0,
+            tot_ms=t_tgt,
+            mot_ms=t_egr_base,
+            mission_target=target_vu or 0,
+            pkg_target_grid=target_grid,
+            pkg_target_vu=target_vu or 0,
+            priority=220,
+            uflags=0x00101080,
+        )
+        return fl, t_tgt
+
+    # Pre-allocate Hornet 2 & Mako 2 VU_IDs so Red QRA scrambles lock straight onto them!
+    spade1_vu = alloc_fl_vu()
+    hornet1_vu = alloc_fl_vu()
+    hornet2_vu = alloc_fl_vu()
+    hornet3_vu = alloc_fl_vu()
+
+    lancer1_vu = alloc_fl_vu()
+    mako1_vu = alloc_fl_vu()
+    mako2_vu = alloc_fl_vu()
+    mako3_vu = alloc_fl_vu()
+
+    vulture1_vu = alloc_fl_vu()
+    vulture2_vu = alloc_fl_vu()
+    vulture3_vu = alloc_fl_vu()
+
+    # --- Package 1 (CVN-71 USS Theodore Roosevelt): 12x F/A-18E (8 Strike + 4 Escort) + 2x EA-18G SEAD ---
+    p1_vu, p1_cid = alloc_pkg_vu(), alloc_cid()
+    p1_flights = [
+        make_carrier_combat_flight(
+            spade1_vu, p1_vu, p1_cid, sq_specs["cvn71_ea18g"], 2, 0,
+            mission=11, cs_name="Spade", cs_num=1, loadout=lo_growler_sead,
+            takeoff_offset_min=18.0, lane_dy=-2, cruise_alt_ft=24000,
+            target_grid=(505, 582), target_vu=sa10_vu, target_bldg=255,
+            target_act=14, route_act=0, target_flags=0x2001, speed_ktas=430.0,
+        ),
+        make_carrier_combat_flight(
+            hornet1_vu, p1_vu, p1_cid, sq_specs["cvn71_f18e"], 4, 0,
+            mission=10, cs_name="Hornet", cs_num=1, loadout=lo_rhino_escort,
+            takeoff_offset_min=20.0, lane_dy=0, cruise_alt_ft=28000,
+            target_grid=kalma_grid, target_vu=None, target_bldg=255,
+            target_act=10, route_act=10, target_flags=0x6001, speed_ktas=450.0, loiter_min=10.0,
+        ),
+        make_carrier_combat_flight(
+            hornet2_vu, p1_vu, p1_cid, sq_specs["cvn71_f18e"], 4, 2,
+            mission=15, cs_name="Hornet", cs_num=2, loadout=lo_rhino_jdam_he,
+            takeoff_offset_min=23.0, lane_dy=0, cruise_alt_ft=21000,
+            target_grid=kalma_grid, target_vu=kalma_vu, target_bldg=0,
+            target_act=17, route_act=0, target_flags=0x2001, speed_ktas=420.0,
+        ),
+        make_carrier_combat_flight(
+            hornet3_vu, p1_vu, p1_cid, sq_specs["cvn71_f18e"], 4, 4,
+            mission=15, cs_name="Hornet", cs_num=3, loadout=lo_rhino_jsow,
+            takeoff_offset_min=28.0, lane_dy=2, cruise_alt_ft=22000,
+            target_grid=kalma_grid, target_vu=kalma_vu, target_bldg=1,
+            target_act=17, route_act=0, target_flags=0x2001, speed_ktas=420.0,
+        ),
+    ]
+    unit_records.append(
+        build_multi_flight_package_record(
+            pkg_tmpl, p1_vu, p1_cid, team=1,
+            flight_vus=[f.vu_id for f, _ in p1_flights],
+            mission=15, target_grid=kalma_grid, target_vu=kalma_vu, tot_ms=p1_flights[2][1],
+        )
+    )
+    for fl, _ in p1_flights:
+        fl_ct, _, fuel_w = ac_db[fl.aircraft]
+        unit_records.append(build_flight_record(fl, fl_ct, fuel_w, cur_time))
+
+    # --- Package 2 (CVN-70 USS Carl Vinson): 12x F/A-18E (4 Strike + 8 Escort) + 2x EA-18G Standoff ECM ---
+    p2_vu, p2_cid = alloc_pkg_vu(), alloc_cid()
+    # Build Lancer 1 Standoff ECM N-S racetrack 28 NM East of Kalma Airport: (564, 598) <-> (564, 570)
+    lancer_fl, _ = make_carrier_combat_flight(
+        lancer1_vu, p2_vu, p2_cid, sq_specs["cvn70_ea18g"], 2, 0,
+        mission=31, cs_name="Lancer", cs_num=1, loadout=lo_growler_ecm,
+        takeoff_offset_min=18.0, lane_dy=4, cruise_alt_ft=25000,
+        target_grid=(564, 570), target_vu=None, target_bldg=255,
+        target_act=26, route_act=26, target_flags=0x2061, speed_ktas=410.0, loiter_min=45.0,
+    )
+    # Place WP3 cleanly at the North anchor of the ECM racetrack (no backtracking!)
+    lancer_fl.waypoints[2] = WaypointSpec(
+        gx=564, gy=598, alt_ft=25000,
+        arrive_ms=lancer_fl.waypoints[1].arrive_ms + travel_time_ms((631, 596), (564, 598), 410.0),
+        action=26, route_action=26, formation=0x80, flags=0x2021,
+    )
+    t_ecm_leg = travel_time_ms((564, 598), (564, 570), 410.0)
+    lancer_fl.waypoints[3].arrive_ms = lancer_fl.waypoints[2].arrive_ms + t_ecm_leg
+    lancer_fl.waypoints[3].depart_ms = lancer_fl.waypoints[3].arrive_ms + 45 * 60_000
+    p2_flights = [
+        (lancer_fl, lancer_fl.tot_ms),
+        make_carrier_combat_flight(
+            mako1_vu, p2_vu, p2_cid, sq_specs["cvn70_f18e"], 4, 0,
+            mission=10, cs_name="Mako", cs_num=1, loadout=lo_rhino_escort,
+            takeoff_offset_min=20.0, lane_dy=6, cruise_alt_ft=29000,
+            target_grid=kalma_grid, target_vu=None, target_bldg=255,
+            target_act=10, route_act=10, target_flags=0x6001, speed_ktas=450.0, loiter_min=10.0,
+        ),
+        make_carrier_combat_flight(
+            mako2_vu, p2_vu, p2_cid, sq_specs["cvn70_f18e"], 4, 2,
+            mission=15, cs_name="Mako", cs_num=2, loadout=lo_rhino_jsow,
+            takeoff_offset_min=23.0, lane_dy=6, cruise_alt_ft=22000,
+            target_grid=kalma_grid, target_vu=kalma_vu, target_bldg=2,
+            target_act=17, route_act=0, target_flags=0x2001, speed_ktas=420.0,
+        ),
+        make_carrier_combat_flight(
+            mako3_vu, p2_vu, p2_cid, sq_specs["cvn70_f18e"], 4, 4,
+            mission=10, cs_name="Mako", cs_num=3, loadout=lo_rhino_escort,
+            takeoff_offset_min=27.0, lane_dy=4, cruise_alt_ft=30000,
+            target_grid=kalma_grid, target_vu=None, target_bldg=255,
+            target_act=10, route_act=10, target_flags=0x6001, speed_ktas=450.0, loiter_min=15.0,
+        ),
+    ]
+    unit_records.append(
+        build_multi_flight_package_record(
+            pkg_tmpl, p2_vu, p2_cid, team=1,
+            flight_vus=[f.vu_id for f, _ in p2_flights],
+            mission=15, target_grid=kalma_grid, target_vu=kalma_vu, tot_ms=p2_flights[2][1],
+        )
+    )
+    for fl, _ in p2_flights:
+        fl_ct, _, fuel_w = ac_db[fl.aircraft]
+        unit_records.append(build_flight_record(fl, fl_ct, fuel_w, cur_time))
+
+    # --- Package 3 (CVN-65 USS Enterprise): 12x F/A-18F (8 Strike + 4 Escort) ---
+    p3_vu, p3_cid = alloc_pkg_vu(), alloc_cid()
+    p3_flights = [
+        make_carrier_combat_flight(
+            vulture1_vu, p3_vu, p3_cid, sq_specs["cvn65_f18f"], 4, 0,
+            mission=10, cs_name="Vulture", cs_num=1, loadout=lo_rhino_escort,
+            takeoff_offset_min=20.0, lane_dy=-6, cruise_alt_ft=27000,
+            target_grid=kalma_grid, target_vu=None, target_bldg=255,
+            target_act=10, route_act=10, target_flags=0x6001, speed_ktas=450.0, loiter_min=10.0,
+        ),
+        make_carrier_combat_flight(
+            vulture2_vu, p3_vu, p3_cid, sq_specs["cvn65_f18f"], 4, 2,
+            mission=15, cs_name="Vulture", cs_num=2, loadout=lo_rhino_jdam_ap,
+            takeoff_offset_min=23.0, lane_dy=-6, cruise_alt_ft=20000,
+            target_grid=kalma_grid, target_vu=kalma_vu, target_bldg=3,
+            target_act=17, route_act=0, target_flags=0x2001, speed_ktas=420.0,
+        ),
+        make_carrier_combat_flight(
+            vulture3_vu, p3_vu, p3_cid, sq_specs["cvn65_f18f"], 4, 4,
+            mission=15, cs_name="Vulture", cs_num=3, loadout=lo_rhino_jdam_he,
+            takeoff_offset_min=28.0, lane_dy=-4, cruise_alt_ft=21000,
+            target_grid=kalma_grid, target_vu=kalma_vu, target_bldg=255,
+            target_act=17, route_act=0, target_flags=0x2001, speed_ktas=420.0,
+        ),
+    ]
+    unit_records.append(
+        build_multi_flight_package_record(
+            pkg_tmpl, p3_vu, p3_cid, team=1,
+            flight_vus=[f.vu_id for f, _ in p3_flights],
+            mission=15, target_grid=kalma_grid, target_vu=kalma_vu, tot_ms=p3_flights[1][1],
+        )
+    )
+    for fl, _ in p3_flights:
+        fl_ct, _, fuel_w = ac_db[fl.aircraft]
+        unit_records.append(build_flight_record(fl, fl_ct, fuel_w, cur_time))
+
+    # --- Airborne Support Flights (Active on Station at T=0!) ---
+    def add_orbit_flight(
+        sq: SquadronSpec,
+        count: int,
+        slot_start: int,
+        mission: int,
+        cs_name: str,
+        cs_num: int,
+        loadout: dict[int, tuple[int, int]],
+        orbit_p1: tuple[int, int],
+        orbit_p2: tuple[int, int],
+        alt_ft: int,
+        speed_ktas: float,
+        wp_act: int,
+        wp_ract: int,
+        loiter_min: float,
+        divert_ab: tuple[int, tuple[int, int]] | None = None,
+    ):
+        fl_vu, pkg_vu = alloc_fl_vu(), alloc_pkg_vu()
+        pkg_cid = alloc_cid()
+        fl_ct, _, fuel_w = ac_db[sq.aircraft]
+        t_leg = travel_time_ms(orbit_p1, orbit_p2, speed_ktas)
+        t_loit = int(round(loiter_min * 60_000))
+        t_ret = travel_time_ms(orbit_p2, sq.airbase_grid, speed_ktas)
+        ldir = compass_dir(orbit_p2[0] - orbit_p1[0], orbit_p2[1] - orbit_p1[1])
+        wps = [
+            WaypointSpec(
+                gx=sq.airbase_grid[0], gy=sq.airbase_grid[1], alt_ft=0,
+                arrive_ms=cur_time - 1_200_000, action=1, route_action=0,
+                formation=0x41, flags=0x100080, target_vu=sq.airbase_vu,
+            ),
+            WaypointSpec(
+                gx=orbit_p1[0], gy=orbit_p1[1], alt_ft=alt_ft,
+                arrive_ms=cur_time, action=wp_act, route_action=wp_ract,
+                formation=0x41, flags=0x6021,
+            ),
+            WaypointSpec(
+                gx=orbit_p2[0], gy=orbit_p2[1], alt_ft=alt_ft,
+                arrive_ms=cur_time + t_leg, depart_ms=cur_time + t_leg + t_loit,
+                action=wp_act, route_action=wp_ract, formation=0x41, flags=0x2061,
+            ),
+            WaypointSpec(
+                gx=sq.airbase_grid[0], gy=sq.airbase_grid[1], alt_ft=0,
+                arrive_ms=cur_time + t_leg + t_loit + t_ret,
+                action=7, route_action=0, formation=0x41, flags=0x202900, target_vu=sq.airbase_vu,
+            ),
+        ]
+        if divert_ab is not None:
+            wps.append(
+                WaypointSpec(
+                    gx=divert_ab[1][0], gy=divert_ab[1][1], alt_ft=0,
+                    arrive_ms=cur_time + t_leg + t_loit + t_ret,
+                    action=7, route_action=7, formation=0x41, flags=0x0D00, target_vu=divert_ab[0],
+                )
+            )
+        fl = FlightSpec(
+            vu_id=fl_vu, camp_id=alloc_cid(), pkg_vu=pkg_vu, pkg_camp_id=pkg_cid,
+            sq_vu=sq.vu_id, team=sq.team, aircraft=sq.aircraft, count=count,
+            slot_start=slot_start, spawn_grid=orbit_p1, spawn_alt_ft=alt_ft,
+            cur_wp=2, mission=mission, last_dir=ldir,
+            callsign_id=CALLSIGNS[cs_name], callsign_num=cs_num,
+            loadout=loadout, waypoints=wps,
+            fuel_burnt=int(fuel_w * 0.04),
+            tot_ms=cur_time, mot_ms=cur_time + t_leg + t_loit,
+            pkg_target_grid=orbit_p1, priority=200, uflags=0x00100080,
+        )
+        unit_records.append(build_package_record(pkg_tmpl, fl, cur_time))
+        unit_records.append(build_flight_record(fl, fl_ct, fuel_w, cur_time))
+
+    # 1x E-2C Hawkeye AWACS (CVN-71) orbiting SE of CSG at 26,000 ft
+    add_orbit_flight(
+        sq_specs["cvn71_e2c"], 1, 0, mission=26, cs_name="Chalice", cs_num=1, loadout={},
+        orbit_p1=(flag_x + 15, flag_y - 25), orbit_p2=(flag_x + 15, flag_y + 25),
+        alt_ft=26000, speed_ktas=280.0, wp_act=20, wp_ract=20, loiter_min=240.0,
+        divert_ab=(divert_vu, divert_grid),
+    )
+    # 1x E-2C Hawkeye AWACS (CVN-65) orbiting NW of CSG at 28,000 ft
+    add_orbit_flight(
+        sq_specs["cvn65_e2c"], 1, 0, mission=26, cs_name="Magic", cs_num=1, loadout={},
+        orbit_p1=(flag_x - 20, flag_y + 32), orbit_p2=(flag_x - 20, flag_y - 28),
+        alt_ft=28000, speed_ktas=280.0, wp_act=20, wp_ract=20, loiter_min=240.0,
+        divert_ab=(divert_vu, divert_grid),
+    )
+    # 1x KC-10 Extender Tanker (REFUEL_BOTH boom + drogue, TACAN_TANKER!) orbiting 24 NM South of CSG at 20,000 ft
+    add_orbit_flight(
+        sq_specs["tanker_kc10"], 1, 0, mission=28, cs_name="Texaco", cs_num=1, loadout={},
+        orbit_p1=(flag_x - 10, flag_y - 44), orbit_p2=(flag_x - 55, flag_y - 44),
+        alt_ft=20000, speed_ktas=270.0, wp_act=24, wp_ract=24, loiter_min=240.0,
+    )
+    # 2x MH-60R Seahawks (CVN-70) airborne Carrier Plane Guard / Maritime Patrol at 600 ft
+    add_orbit_flight(
+        sq_specs["cvn70_mh60r"], 2, 0, mission=37, cs_name="Hunter", cs_num=1, loadout=lo_mh60r,
+        orbit_p1=(flag_x - 3, flag_y + 6), orbit_p2=(flag_x + 8, flag_y - 6),
+        alt_ft=600, speed_ktas=120.0, wp_act=0, wp_ract=0, loiter_min=180.0,
+    )
+
+    # --- Team 6 (DPRK) Defending Coastal Base Aircraft at Kalma Airport (ZKWS) ---
+    # 1) Airborne Coastal BARCAP: 4x MiG-29S (Cobra 1) at 22,000 ft, 14 NM East of Kalma
+    add_orbit_flight(
+        sq_specs["kalma_mig29"], 4, 0, mission=2, cs_name="Cobra", cs_num=1, loadout=lo_mig29s,
+        orbit_p1=(coast_x + 24, kalma_grid[1] + 12), orbit_p2=(coast_x + 24, kalma_grid[1] - 12),
+        alt_ft=22000, speed_ktas=420.0, wp_act=12, wp_ract=0, loiter_min=90.0,
+    )
+    # 2) Airborne Outer BARCAP: 4x Su-27 (Shark 1) at 26,000 ft, 26 NM East of Kalma
+    add_orbit_flight(
+        sq_specs["kalma_su27"], 4, 0, mission=2, cs_name="Shark", cs_num=1, loadout=lo_su27,
+        orbit_p1=(coast_x + 48, kalma_grid[1] - 14), orbit_p2=(coast_x + 48, kalma_grid[1] + 14),
+        alt_ft=26000, speed_ktas=440.0, wp_act=12, wp_ract=0, loiter_min=90.0,
+    )
+
+    # 3) & 4) Runway QRA Interceptors scrambling directly off Kalma Airport to defend the base!
+    def add_red_qra_intercept(sq: SquadronSpec, slot_start: int, cs_name: str, cs_num: int, loadout: dict[int, tuple[int, int]], to_min: float, target_vu: int, alt_ft: int):
+        fl_vu, pkg_vu = alloc_fl_vu(), alloc_pkg_vu()
+        pkg_cid = alloc_cid()
+        fl_ct, _, fuel_w = ac_db[sq.aircraft]
+        t_to = cur_time + int(round(to_min * 60_000))
+        climb_pt = (coast_x + 25, kalma_grid[1])
+        int_pt = (coast_x + 70, kalma_grid[1])
+        t_cl = t_to + travel_time_ms(kalma_grid, climb_pt, 400.0) + 60_000
+        t_int = t_cl + travel_time_ms(climb_pt, int_pt, 460.0)
+        t_cap = t_int + 1_800_000
+        t_land = t_cap + travel_time_ms(int_pt, kalma_grid, 400.0)
+        wps = [
+            WaypointSpec(
+                gx=kalma_grid[0], gy=kalma_grid[1], alt_ft=0, arrive_ms=t_to,
+                action=1, route_action=0, formation=0x41, flags=0x104080, target_vu=kalma_vu,
+            ),
+            WaypointSpec(
+                gx=climb_pt[0], gy=climb_pt[1], alt_ft=alt_ft, arrive_ms=t_cl,
+                action=0, route_action=0, formation=0x80, flags=0x0,
+            ),
+            WaypointSpec(
+                gx=int_pt[0], gy=int_pt[1], alt_ft=alt_ft, arrive_ms=t_int,
+                action=13, route_action=0, formation=0x80, flags=0x2001, target_vu=target_vu,
+            ),
+            WaypointSpec(
+                gx=coast_x + 20, gy=kalma_grid[1], alt_ft=alt_ft, arrive_ms=t_int + 240_000,
+                depart_ms=t_cap, action=12, route_action=0, formation=0x80, flags=0x2061,
+            ),
+            WaypointSpec(
+                gx=kalma_grid[0], gy=kalma_grid[1], alt_ft=0, arrive_ms=t_land,
+                action=7, route_action=0, formation=0x41, flags=0x202900, target_vu=kalma_vu,
+            ),
+        ]
+        fl = FlightSpec(
+            vu_id=fl_vu, camp_id=alloc_cid(), pkg_vu=pkg_vu, pkg_camp_id=pkg_cid,
+            sq_vu=sq.vu_id, team=6, aircraft=sq.aircraft, count=4, slot_start=slot_start,
+            spawn_grid=kalma_grid, spawn_alt_ft=0, cur_wp=1, mission=9, last_dir=8,
+            callsign_id=CALLSIGNS[cs_name], callsign_num=cs_num, loadout=loadout,
+            waypoints=wps, fuel_burnt=0, tot_ms=t_int, mot_ms=t_cap,
+            mission_target=target_vu, pkg_target_grid=int_pt, pkg_target_vu=target_vu,
+            priority=240, uflags=0x00101080,
+        )
+        unit_records.append(build_package_record(pkg_tmpl, fl, cur_time))
+        unit_records.append(build_flight_record(fl, fl_ct, fuel_w, cur_time))
+
+    add_red_qra_intercept(sq_specs["kalma_mig29"], 2, "Cobra", 2, lo_mig29s, 23.0, hornet2_vu, 24000)
+    add_red_qra_intercept(sq_specs["kalma_su27"], 2, "Shark", 2, lo_su27, 26.0, mako2_vu, 27000)
+
+    kst_min = ((cur_time // 60_000) + KTO_TIMEZONE * 60) % 1440
+    kst_str = f"{kst_min // 60:02d}:{kst_min % 60:02d} KST"
+    briefing = (
+        f"3-Carrier Strike Group (CVN-71/70/65) {actual_coast_nm:.0f} NM off the coast "
+        f"({actual_base_nm:.1f} NM to Kalma AB) in severe storm ({kst_str}, 1,000 ft overcast, 952 hPa). "
+        f"36 Super Hornets (20 Strike, 16 Escort) + Growlers/E-2C/KC-10 vs 16 MiG-29S/Su-27 & SAMs."
+    )
+    new_cmp = replace_cmp_squadron_table(
+        bytearray(cmp_raw),
+        sq_infos,
+        briefing=briefing,
+        new_name=new_name,
+        team_points={1: 100, 6: 60},
+        cur_time_ms=cur_time,
+    )
+    file_map[".tea"] = boost_tea_air_experience(file_map[".tea"], teams=(1, 6), air_exp=100)
+
+    # Update .te team points cleanly (Team 1 U.S. vs Team 6 DPRK)
+    te_txt = file_map[".te"].decode("ascii", errors="replace")
+    te_txt = te_txt.replace("1 66 26", "1 100 0").replace("6 20 0", "6 60 0")
+    file_map[".te"] = te_txt.encode("ascii")
+
+    write_companion_twx(
+        bms_dir, output_path, yr, mo, dy, cur_time,
+        weather_type=weather_type, inclement_temp_c=inclement_temp_c,
+    )
+    write_and_verify_tac(bms_dir, ordered, file_map, new_cmp, unit_records, new_name, output_path)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Build multi-flight Falcon BMS 4.38 KTO Tactical Engagements.")
     ap.add_argument("--bms-dir", default=parse_te.DEFAULT_BMS_DIR, help="Falcon BMS 4.38 install directory")
@@ -1059,6 +1886,14 @@ def main():
         help="Anti-Winchester AI commit mode: 'catm' (inert CATM-9X, default), 'rear-ir' (1-NM rear-aspect AIM-9B/AA-2C), or 'guns-only'",
     )
 
+    p_strike = sub.add_parser("carrier-strike", help="3-carrier 80 NM coastal airbase strike in very inclement weather")
+    p_strike.add_argument("--name", default="TE_3Carrier_Coastal_Strike")
+    p_strike.add_argument("--distance-nm", type=float, default=80.0, help="Distance in NM from flagship CVN-71 to coast (default 80)")
+    p_strike.add_argument("--time", default="11:00", help="Time spec: 'noon', 'sunset-30', 'HH:MM' (KST), or 'HH:MMZ'")
+    p_strike.add_argument("--date", default="2025-10-15", help="Calendar date YYYY-MM-DD written to .twx")
+    p_strike.add_argument("--weather", type=int, default=3, help="Weather type: 0=SUNNY, 1=FAIR, 2=POOR, 3=INCLEMENT (default 3)")
+    p_strike.add_argument("--temp", type=int, default=8, help="Inclement temperature in C (+8 = heavy rain/storm, -6 = snow)")
+
     args = ap.parse_args()
     bms_dir = Path(args.bms_dir)
     out_path = bms_dir / "Data" / "Campaign" / f"{args.name}.tac"
@@ -1094,6 +1929,17 @@ def main():
             date_str=args.date,
             weather_type=args.weather,
             commit_mode=args.commit_mode,
+        )
+    elif args.cmd == "carrier-strike":
+        build_carrier_strike_te(
+            bms_dir=bms_dir,
+            new_name=args.name,
+            output_path=out_path,
+            distance_nm=args.distance_nm,
+            time_spec=args.time,
+            date_str=args.date,
+            weather_type=args.weather,
+            inclement_temp_c=args.temp,
         )
 
 

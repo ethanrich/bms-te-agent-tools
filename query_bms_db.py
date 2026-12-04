@@ -152,67 +152,38 @@ def query_callsigns(bms_dir: Path, query: str) -> list[tuple[int, str]]:
 
 
 def query_kto_airbases(bms_dir: Path) -> list[tuple[int, int, int, int, int, str]]:
-    """Scan existing KTO .tac files + Te_New_Nt.tac for verified airbase VU_IDs, grids, and owners."""
+    """Read all KTO airbase objectives from Te_New_Nt.tac .obj + CampObjData.XML names."""
     ct, _, _, _ = load_bms_db(bms_dir)
-    # First collect human names from existing Campaign .tac SquadronInfo tables
-    names_by_vu: dict[int, str] = {}
-    for tac in sorted((bms_dir / "Data" / "Campaign").glob("*.tac")):
-        if tac.name.lower().startswith("te_new"):
-            continue
-        try:
-            files = parse_te.unpack_tac(tac)
-            _, c_us = struct.unpack_from("<II", files[".cmp"], 0)
-            c_raw = parse_te.f4_lzss_expand(files[".cmp"][8:], c_us)
-            _, _, u_us = struct.unpack_from("<IHI", files[".uni"], 0)
-            u_raw = parse_te.f4_lzss_expand(files[".uni"][10:], u_us)
-            sq_ab = {}
-            last_off = -100
-            for off in range(0, len(u_raw) - 40):
-                if off < last_off + 70:
-                    continue
-                t1, t2 = struct.unpack_from("<H", u_raw, off)[0], struct.unpack_from("<H", u_raw, off + 10)[0]
-                if t1 == t2 and t1 >= 100 and ct.get(t1 - 100, {}).get("Class") == "6":
-                    vu, cr = struct.unpack_from("<II", u_raw, off + 2)
-                    if 0 < vu < 1_000_000 and cr < 10:
-                        last_off = off
-                        c = ct[t1 - 100]
-                        if c["Domain"] == "2" and c["Type"] == "3" and off + 1647 <= len(u_raw):
-                            sq_ab[vu] = struct.unpack_from("<I", u_raw, off + 1639)[0]
-            for n_sq in range(1, 32):
-                off = len(c_raw) - 17 - 2 - n_sq * 196
-                if off > 15000 and struct.unpack_from("<H", c_raw, off)[0] == n_sq:
-                    for i in range(n_sq):
-                        rec = c_raw[off + 2 + i * 196 : off + 2 + (i + 1) * 196]
-                        vu = struct.unpack_from("<I", rec, 8)[0]
-                        if vu in sq_ab and sq_ab[vu] < 8000:
-                            ab_nm = rec[27:67].split(b"\x00")[0].decode("ascii", errors="replace").split(" - ")[0]
-                            names_by_vu[sq_ab[vu]] = ab_nm
-                    break
-        except Exception:
-            pass
+    camp_names: dict[int, str] = {}
+    camp_xml = bms_dir / "Data" / "Campaign" / "CampObjData.XML"
+    if camp_xml.exists():
+        for co in ET.parse(camp_xml).getroot().iter("CampObj"):
+            cid_s = co.attrib.get("CampId") or co.findtext("CampId")
+            nm = co.findtext("CampName")
+            if cid_s and nm:
+                camp_names[int(cid_s)] = nm.strip()
 
-    # Verify exact grid, owner, and camp_id from Te_New_Nt.tac .obj
     files = parse_te.unpack_tac(bms_dir / "Data" / "Campaign" / "Te_New_Nt.tac")
     _, usize, _ = struct.unpack_from("<HII", files[".obj"], 0)
     raw = parse_te.f4_lzss_expand(files[".obj"][10:], usize)
     results = []
-    for ab_vu, ab_nm in sorted(names_by_vu.items()):
-        pat = struct.pack("<II", ab_vu, 0)
-        pos = 0
-        while True:
-            idx = raw.find(pat, pos)
-            if idx == -1 or idx < 2:
-                break
-            t1, t2 = struct.unpack_from("<H", raw, idx - 2)[0], struct.unpack_from("<H", raw, idx + 8)[0]
-            if t1 == t2 and t1 >= 100:
-                x, y = struct.unpack_from("<hh", raw, idx + 10)
-                owner = raw[idx + 26]
-                cid = struct.unpack_from("<H", raw, idx + 27)[0]
-                if 0 <= x <= 1024 and 0 <= y <= 1024:
-                    results.append((ab_vu, x, y, owner, cid, ab_nm))
-                    break
-            pos = idx + 1
-    return results
+    pos = 0
+    while pos < len(raw) - 35:
+        t1 = struct.unpack_from("<H", raw, pos)[0]
+        t2 = struct.unpack_from("<H", raw, pos + 10)[0]
+        if t1 == t2 and t1 >= 100:
+            c = ct.get(t1 - 100)
+            if c and c["Class"] == "4" and c["Type"] == "1":
+                vu, cr = struct.unpack_from("<II", raw, pos + 2)
+                x, y = struct.unpack_from("<hh", raw, pos + 12)
+                owner = raw[pos + 28]
+                cid = struct.unpack_from("<H", raw, pos + 29)[0]
+                if 0 < vu < 10000 and cr == 0 and 0 <= x <= 1024 and 0 <= y <= 1024:
+                    results.append((vu, x, y, owner, cid, camp_names.get(cid, f"Airbase#{cid}")))
+                    pos += 50
+                    continue
+        pos += 1
+    return sorted(results, key=lambda r: (r[3], r[5]))
 
 
 def main():

@@ -32,7 +32,7 @@ def audit_tac(tac_path: Path, bms_dir: Path) -> list[str]:
 
     # Parse SquadronInfo in .cmp (must scan n_sq >= 1 and verify first_vu so zero-padded tails don't match 0)
     sq_infos = {}
-    for n_sq in range(1, 32):
+    for n_sq in range(1, 64):
         off = len(cmp_raw) - 17 - 2 - n_sq * 196
         if off > 15000 and struct.unpack_from("<H", cmp_raw, off)[0] == n_sq:
             first_vu = struct.unpack_from("<I", cmp_raw, off + 2 + 8)[0]
@@ -53,6 +53,7 @@ def audit_tac(tac_path: Path, bms_dir: Path) -> list[str]:
     sqns: dict[int, tuple[int, int, int, int, int]] = {}
     flights = []
     tfs = []
+    bats = []
     errors: list[str] = []
 
     for u_idx in range(n_units):
@@ -98,6 +99,9 @@ def audit_tac(tac_path: Path, bms_dir: Path) -> list[str]:
         if utype == "TaskForce":
             next_pos = wp_pos + 2
             tfs.append((vu, x, y, cur_wp, n_wp))
+        elif utype == "Battalion":
+            next_pos = wp_pos + 41
+            bats.append((vu, team, x, y, n_wp))
         elif utype == "Squadron":
             next_pos = pos + 1696
             ab_vu = struct.unpack_from("<I", uni, pos + 1639)[0]
@@ -159,7 +163,7 @@ def audit_tac(tac_path: Path, bms_dir: Path) -> list[str]:
 
     status = "PASS" if not errors else f"FAIL ({len(errors)} errors)"
     print(f"[{status}] {tac_path.name}: {pos}/{len(uni)} bytes | {n_units} units "
-          f"({len(sqns)} sqns, {len(pkgs)} pkgs, {len(flights)} flights, {len(tfs)} TFs) | "
+          f"({len(sqns)} sqns, {len(pkgs)} pkgs, {len(flights)} flights, {len(tfs)} TFs, {len(bats)} bats) | "
           f"{len(sq_infos)} .cmp SquadronInfos")
     for e in errors:
         print(f"  ERR: {e}")

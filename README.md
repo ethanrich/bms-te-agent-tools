@@ -7,10 +7,10 @@ A zero-dependency Python toolkit for **inspecting**, **querying**, **synthesizin
 | Script | Purpose |
 | :--- | :--- |
 | `parse_te.py` | Unpacks, decompresses, and decodes any BMS 4.38 `.tac` file (teams, stances, flights, loadouts, naval task forces, ground units, squadrons; `--details` adds exact waypoints, fuel, slots, `plane_stats`, and callsigns). |
-| `query_bms_db.py` | Queries `Falcon4_CT/UCD/VCD/WLD/WCD.xml`, `Strings.txt`, `TERRAIN_POLAK.BIL`, and `Te_New_Nt.tac` for aircraft `CtIdx`/weights/pylons, weapon IDs, callsigns, KTO terrain elevations/mountains, and static airbase `VU_ID`s. |
+| `query_bms_db.py` | Queries `Falcon4_CT/UCD/VCD/WLD/WCD.xml`, `Strings.txt`, `TERRAIN_POLAK.BIL`, `CampObjData.XML`, and `Te_New_Nt.tac` for aircraft `CtIdx`/weights/pylons, weapon IDs, callsigns, KTO terrain elevations/mountains, and all 80 static KTO airbase `VU_ID`s. |
 | `make_te.py` | Clones a KTO carrier 1v1 `.tac` template, swaps player/enemy aircraft & validated pylon loadouts, syncs `plane_stats[4]` & `FuelWeight`, updates `.cmp` metadata & `SquadronInfo`, recompresses, and verifies. |
-| `te_builder.py` | General-purpose **multi-flight TE synthesizer** (library + CLI presets): builds arbitrary numbers of Squadrons, Packages, Flights (1–4 ship), airborne formations, steaming carriers, and multi-squadron player selection from scratch. |
-| `audit_te.py` | Strict sequential (non-heuristic) byte-for-byte binary verifier that checks stream alignment, `plane_stats[4]` vs `roster` (catching ghost 2D slots), unique `vu_id`/`camp_id`, non-overlapping squadron slots, and `.cmp` `SquadronInfo` consistency. |
+| `te_builder.py` | General-purpose **multi-flight TE synthesizer** (library + CLI presets): builds arbitrary numbers of Squadrons, single- or multi-flight Packages, Flights (1–4 ship), airborne formations, multi-carrier steaming TaskForces, Ground SAM/AAA Battalions, and authentic `.twx` storm weather. |
+| `audit_te.py` | Strict sequential (non-heuristic) byte-for-byte binary verifier that checks stream alignment across `Flight`, `Package`, `Squadron`, `TaskForce`, and `Battalion` records, `plane_stats[4]` vs `roster` (catching ghost 2D slots), unique `vu_id`/`camp_id`, non-overlapping squadron slots, and `.cmp` `SquadronInfo` consistency. |
 
 ---
 
@@ -50,7 +50,7 @@ python query_bms_db.py --airbases
 
 ### 3. Build Custom Tactical Engagements (`make_te.py` & `te_builder.py`)
 
-All builders rely solely on stock Falcon BMS 4.38 KTO template files (`TE_BMS_06_F-18C_QRA.tac`, `TE_BMS_01_Low_Level.tac`, `TE_BMS_01_Low_Level.twx`).
+All builders rely solely on stock Falcon BMS 4.38 KTO template files (`TE_BMS_06_F-18C_QRA.tac`, `TE_BMS_01_Low_Level.tac`, `TE_BMS_03_F-16_DEAD.tac`, and stock `.twx` weather presets `TE_BMS_02_F-15C_Defense.twx` / `TE_BMS_01_Low_Level.twx` / `TE_BMS_06_F-18C_QRA.twx` / `TE_BMS_00_Benchmark_Test.twx`).
 
 ```powershell
 # 1v1 Carrier QRA Intercept: F/A-18E (10x AIM-120C, 4x AIM-9X, 480gal) vs 1x J-16 100 NM WNW
@@ -61,12 +61,15 @@ python te_builder.py carrier-landing --name TE_Super_Hornet_Carrier_Landing --ti
 
 # Massive 24v24 Guns-Only Mountain Dogfight at High Noon (ACE AI, 1-to-1 INTERCEPT pairing, inert CATM-9X anti-Winchester)
 python te_builder.py mountain-dogfight --name TE_24v24_Mountain_Guns_Only --time noon --date 2025-06-15 --commit-mode catm
+
+# 3-Carrier 80 NM Coastal Airbase Strike in Very Inclement Storm Weather (CVN-71/70/65, 36 Super Hornets + Support vs Kalma AB)
+python te_builder.py carrier-strike --name TE_3Carrier_Coastal_Strike --distance-nm 80 --time 11:00 --weather 3
 ```
 
 ### 4. Strict Binary Audit (`audit_te.py`)
 
 ```powershell
-python audit_te.py TE_Super_Hornet_1v1_Intercept TE_Super_Hornet_Carrier_Landing TE_24v24_Mountain_Guns_Only
+python audit_te.py TE_Super_Hornet_1v1_Intercept TE_Super_Hornet_Carrier_Landing TE_24v24_Mountain_Guns_Only TE_3Carrier_Coastal_Strike
 ```
 
 ---
@@ -97,8 +100,14 @@ Both `.cmp` and `.uni` use Falcon 4's byte-aligned LZSS variant:
   - `CurrentTime` is also duplicated in the `.cmp` campaign news log timestamps (`+2124, +2193, ...`); update all matching occurrences when changing mission time.
 - **Companion `.twx` Weather/Date Sidecar (728 bytes, `<TE_name>.twx`)**:
   - Without a `.twx` file, BMS defaults the calendar date to the PC's current date (causing seasonal sunrise/sunset shifts!).
-  - First 24 bytes (`<6I`): `(version=8, year, month, day, time_ms_utc, weather_type)` where `weather_type`: `0 = SUNNY`, `1 = FAIR`, `2 = POOR`, `3 = INCLEMENT`.
-  - `te_builder.py` automatically writes a matching `.twx` sidecar and supports `--time noon`, `--time sunset-30` (exact NOAA solar sunset math), `--time HH:MM` (local KST), or `--time HH:MMZ` (explicit UTC).
+  - Key verified offsets (`version = 8`, 728 bytes):
+    - `+0..+28` (`7x u32`): `(version=8, year, month, day, time_ms_utc, weather_type, weather_type_2)` where `weather_type`: `0 = SUNNY`, `1 = FAIR`, `2 = POOR`, `3 = INCLEMENT`. Always patch **both `+20` and `+24`** and select a matching stock `.twx` template so cloud layers, density, pressure, winds, and forecast steps actually match!
+    - `+48` (`i32`): cloud ceiling (`45000` ft in storm), `+52` (`i32`): stratus base (`1000` ft in `TE_BMS_00_Benchmark_Test.twx`), `+60` (`i32`): storm tops (`42000` ft), `+88` (`f32`): cloud cover (`0.99`).
+    - `+244` (`u32`): secondary timestamp (patch alongside `+16`). `+248/+256/+264/+272/+280/+288` (`i32`): 6-step forecast weather states (all `3 = INCLEMENT` in `TE_BMS_00_Benchmark_Test.twx` so the storm never clears).
+    - `+296` (`i32`): wind heading (`0` = `000°` North wind — steam carriers `BRC 000°` directly into it!).
+    - `+696..+712` (`4x i32`): temperatures (°C) for `[SUNNY, FAIR, POOR, INCLEMENT]`; patching `+708` from `-6` (snow) to `+8` produces warm-front heavy rain & thunderstorms.
+    - `+712..+728` (`4x i32`): barometric pressures (hPa) for `[SUNNY, FAIR, POOR, INCLEMENT]` (`952` hPa cyclone low in `TE_BMS_00_Benchmark_Test.twx`).
+  - `te_builder.py` automatically selects the matching stock `.twx` template and supports `--time noon`, `--time sunset-30` (exact NOAA solar sunset math), `--time HH:MM` (local KST), or `--time HH:MMZ` (explicit UTC).
 - `+24..+55` (`8x u32`): Team point / strength slots (`0..7`).
 - `+352`: Player team name (null-terminated ASCII).
 - `+372`: Mission briefing string (null-terminated ASCII; safe up to 255 chars).
@@ -133,7 +142,7 @@ Each waypoint starts with `haves: u8`, then 17 fixed bytes:
 `GridX(i16), GridY(i16), GridZ_10ft(i16), Arrive_ms(u32), Action(u8), RouteAction(u8), Formation(u8), Flags(u32)`:
 - If `haves & 0x02`: **45 bytes** = 5 precision target slots of `(TargetVU_num: u32, TargetVU_creator: u32, TargetBuilding: u8)` (BMS 4.38 expanded Falcon 4's original 1-slot target to 5 slots!).
 - If `haves & 0x01`: **4 bytes** = `Depart_ms(u32)` (loiter/CAP/sweep station departure time).
-- Key waypoint actions: `0 = NAV`, `1 = TAKEOFF`, `7 = LAND`, `11 = SWEEP`, `12 = CAP`, `13 = INTERCEPT`, `20 = AWACS`.
+- Key waypoint actions: `0 = NAV`, `1 = TAKEOFF`, `3 = SPLIT/EGRESS`, `7 = LAND`, `10 = ESCORT`, `11 = SWEEP`, `12 = CAP`, `13 = INTERCEPT`, `14 = SEAD_STRIKE`, `17 = STRIKE`, `19 = SEAD_ESCORT`, `20 = AWACS`, `24 = TANKER`, `26 = ECM`.
 - Key formations: `0x41 = Wedge`, `0x80 = Finger Four / Combat Spread`.
 
 #### Exact `FlightClass` Post-Waypoint Body (`50 + 1 + 48*N + 7 + 75` bytes)
@@ -162,9 +171,10 @@ To spawn any flight already airborne at `CurrentTime` with an exact heading and 
 2. Put `WP1` (Takeoff, `flags = 0x100080`, NOT `0x104080`) and `WP2` (a push point directly behind spawn) at timestamps `< CurrentTime`.
 3. Set `current_wp = 3`, with `WP3` directly ahead along your desired heading and `Arrive_ms = CurrentTime + (distance_nm / target_ktas) * 3_600_000`. When BMS deaggregates the flight into 3D, it points nose-on toward `WP3` at the exact implied speed!
 
-#### `PackageClass` (155 bytes for 1 Flight), `SquadronClass` (1696 bytes), `TaskForceClass` (`76 + 18*n_wp` bytes)
-- **Package (155 bytes)**: 74-byte header (`CtIdx = 430`) + `elements(u8 = 1)` + `flight_vu(u32, u32)` + 48 zero bytes + `mission(u8)` at `+131` + `target_vu` (`+135`), `req_target_vu` (`+143`), `tot_ms` (`+151`).
-- **Squadron (1696 bytes)**: 74-byte header + stores + **48-pilot table starting at `+1095` (10 bytes per `PilotClass`, byte `+2 = pilot_skill_and_rating`: `0x04 = ACE`, `0x03 = Veteran`; note `TE_BMS_01_Low_Level` defaults to `40..42` = Recruit/Cadet/Rookie!)** + **`airbase_vu` (`u32, u32`) at `+1639`** + `specialty` (`1 = Air-to-Air Fighter`) at `+1655`.
+#### `PackageClass` (`74 + 1 + 8*N + 72` bytes), `SquadronClass` (1696 bytes), `TaskForceClass` (`76 + 18*n_wp` bytes), `BattalionClass` (`115 + wp_bytes` bytes)
+- **Package (`74 + 1 + 8*n_el + 72` bytes for final multi-flight packages)**: 74-byte header (`CtIdx = 430`) + `n_el(u8)` + `n_el` × `flight_vu(u32, u32)` + **72-byte tail** (`tail[45] = mission(u8)`, `tail[49:57] = tgt_vu(u32, u32)`, `tail[57:65] = req_tgt_vu(u32, u32)`, `tail[65:69] = tot_ms(u32)`, `tail[69:72] = 00 ff 00`). Supports cohesive multi-flight Strike + Escort + SEAD/ECM carrier packages!
+- **Squadron (1696 bytes)**: 74-byte header + stores + **48-pilot table starting at `+1095` (10 bytes per `PilotClass`, byte `+2 = pilot_skill_and_rating`: `0x04 = ACE`, `0x03 = Veteran`; note `TE_BMS_01_Low_Level` defaults to `40..42` = Recruit/Cadet/Rookie!)** + **`airbase_vu` (`u32, u32`) at `+1639`** + `specialty` (`0 = General/Carrier`, `1 = Air-to-Air Fighter`) at `+1655`. A single US CVN TaskForce natively hosts up to 7 squadrons (verified in stock `Save0.cam`).
+- **Battalion (`Domain = 3, Type = 1`; 115 bytes deployed with `n_wp = 0`)**: 74-byte `UnitClass` header + waypoints + **41-byte ground tail** (`tail+3`: `assigned_obj_vu(u32, u32)`, `tail+11`: `last_move(u32)` = `CurrentTime`, `tail+35..38`: supply/fatigue/morale `64 00 64 00`). Verified stock Team 6 SAM/AAA templates in `TE_BMS_03_F-16_DEAD.tac`: `SA-10` (`ct=799`), `SA-3` (`ct=2182`), `AAA` (`ct=520`).
 - **`.tea` (`TeamClass`)**: `airExperience` is at byte `+38` after the repeated team `entity_type` (`0..100`, default `80 = 0x50`; set to `100 = 0x64` for peak AI aggressiveness).
 - **Guns-Only AI Aggression & Anti-Winchester Behavior**:
   - In Falcon BMS TE mode, `FlightClass::HasWeapons()` scans external pylons `1..15` (skipping `HP 0` internal gun) and 3D `DigitalBrain` evaluates A/A missile range at BVR distance. Slick 0-missile `SWEEP` flights at 30 NM immediately call `AbortFlight()` (`cur_wp` jumps to `WP_LAND`) and execute 180° `Separate()` bugouts (even player AI wingmen!).
@@ -174,25 +184,33 @@ To spawn any flight already airborne at `CurrentTime` with an exact heading and 
     3. **`INTERCEPT` (`mission = 9`, `WP action = 13`, `flags = 0x2001`, `priority = 255`)** with explicit 1-to-1 opposing flight `target_vu` pairing on `WP3`, `Package`, and `Flight.mission_target`.
     4. **`--commit-mode catm` (default, verified in-game in BMS 4.38):** mounts inert, non-lethal **`CATM-9X` (`W#766`, `IsCATM 1`, `Strength = 0`, `DamageType = 10`)** on outer wingtip IR rails (`Range = 7 NM`). Confirmed in live 24v24 flights to defeat instant 30 NM Winchester RTB and commit all AI flights straight into a WVR guns-only furball with zero missile kills.
     5. **`--commit-mode rear-ir` (optional):** mounts 1950s 1–2 NM rear-aspect-only missiles (`W#168 AIM-9B` / `W#122 AA-2C`, `Pk = 0.15`, `Strength > 0`) for vintage rear-aspect IR + guns scenarios.
-- **TaskForce**: 74-byte header + `n_wp` × 18-byte waypoints (`haves = 0x0`) + 2-byte supply trailer (`0x00, 0x64`). Giving CVN-71 a straight-North leg `(310, 329) -> (310, 410)` with `uflags = 0x00104060`, `orders = 0x0B` steams the carrier at ~22 kt on `BRC 000°`.
+- **TaskForce (`Domain = 4, Type = 1`)**: 74-byte header + `n_wp` × 18-byte waypoints (`haves = 0x0`) + 2-byte supply trailer (`0x00, 0x64`). Setting `uflags = 0x00104060`, `orders = 0x0B`, `cur_wp = 2` steams the CSG into the wind (`BRC 000°`).
+  - Verified US Navy CVN CSGs: **`CVN-71 USS Theodore Roosevelt`** (`ct=1767`, 10 ships, `roster=0x00055555`), **`CVN-70 USS Carl Vinson`** (`ct=2155`, 10 ships, `roster=0x00055555`), **`CVN-65 USS Enterprise`** (`ct=2279`, 9 ships, `roster=0x00015555`).
+- **Super Hornet Probe-and-Drogue Tankers (`Data\Sim\Acdata\*.txtpb`)**: `F/A-18E`, `F/A-18F`, and `EA-18G` use `REFUEL_DROGUE`; compatible US tankers are **`KC-10`** (`REFUEL_BOTH` + `TACAN_TANKER`), **`KC-135R`** (`REFUEL_BOTH`), and **`KC-130`** (`REFUEL_DROGUE`, 2 baskets).
 
 ---
 
 ## KTO Geography, Terrain, & Reference IDs
 
-- **Grid scale**: `1 grid cell = 1 km ≈ 0.539957 NM` (`5 NM ≈ 9.3 cells`, `30 NM ≈ 55.6 cells`, `100 NM ≈ 185.2 cells`).
+- **Grid scale**: `1 grid cell = 1 km ≈ 0.539957 NM` (`5 NM ≈ 9.3 cells`, `30 NM ≈ 55.6 cells`, `80 NM ≈ 148.2 cells`, `100 NM ≈ 185.2 cells`).
 - **Terrain elevations**: `<BMS_DIR>\Data\Terrdata\korea\terrain\TERRAIN_POLAK.BIL` is a `1024×1024` little-endian `int16` elevation grid in feet with `row = 1023 - grid_y`.
-  - **Yellow Sea (Carrier Ops)**: `x = 310, y = 310..415` is `0 ft` (open ocean).
+  - **Yellow Sea (West Coast Carrier Ops)**: `x = 310, y = 310..415` is `0 ft` (open ocean).
+  - **Sea of Japan (East Coast Multi-Carrier Ops)**: `x = 515..700, y = 550..665` is `0 ft` open ocean — `(660, 584)` sits **79.9 NM East of the Wonsan/Kalma coastline `(512, 584)`** and **81.5 NM East of Kalma Airport (ZKWS) `(509, 584)`**.
   - **Hamgyong / Nangnim Mountain Range** (`x = 505..535, y = 710..790`): average `4,869 ft MSL`, valleys to `829 ft`, peaks up to **`7,999 ft MSL`** — ideal for high-relief mountain dogfights at `15,000–18,000 ft MSL`.
-- **Verified KTO Airbases (`Te_New_Nt.tac`)**:
+- **Verified KTO Airbases (`Te_New_Nt.tac` + `CampObjData.XML`)**:
   - Team 1 (U.S.): `Osan AB (RKSO)` (`vu=1395`, `469,354`), `Gunsan AB (RKJK)` (`vu=998`, `432,224`)
   - Team 2 (ROK): `Gangneung AB (RKNN)` (`vu=934`, `638,429`)
-  - Team 6 (DPRK): `Sunan Intl (ZKPY)` (`vu=1202`, `353,593`), `Kuum-Ni Airbase` (`vu=1432`, `546,552`)
+  - Team 6 (DPRK): `Kalma Airport (ZKWS)` (`vu=967`, `509,584`, `15 ft` coastal peninsula), `Sondok Airbase` (`vu=972`, `509,650`), `Sunan Intl (ZKPY)` (`vu=1202`, `353,593`), `Kuum-Ni Airbase` (`vu=1432`, `546,552`)
 - **Verified Aircraft & Gun IDs (`Falcon4_VCD.xml` / `Falcon4_UCD.xml`)**:
 
 | Aircraft | VCD CtIdx | Flight CtIdx (et) | Squadron CtIdx (et) | Fuel (lbs) | Internal Gun (HP 0) |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **F/A-18E** | `842` | `843` (`943`) | `844` (`944`) | `14,400` | `492` (`20mm M61` x40) |
+| **F/A-18F** | `2471` | `2653` (`2753`) | `2654` (`2754`) | `13,180` | `492` (`20mm M61` x40) |
+| **EA-18G** | `474` | `3157` (`3257`) | `3158` (`3258`) | `13,180` | None (EW/SEAD) |
+| **E-2C** | `220` | `337` (`437`) | `413` (`513`) | `12,400` | None (AWACS) |
+| **MH-60R** | `2134` | `2533` (`2633`) | `2534` (`2634`) | `4,530` | None (ASW/Helo) |
+| **KC-10** | `203` | `323` (`423`) | `399` (`499`) | `256,000` | None (Tanker — Boom+Drogue) |
 | **F-16CM-52** | `2464` | `2640` (`2740`) | `2641` (`2741`) | `7,162` | `492` (`20mm M61` x51) |
 | **J-16** | `648` | `1854` (`1954`) | `1855` (`1955`) | `20,718` | `511` (`30mm GSH-30-1` x15) |
 | **MiG-29S** | `645` | `1849` (`1949`) | `1850` (`1950`) | `7,385` | `511` (`30mm GSH-30-1` x15) |
