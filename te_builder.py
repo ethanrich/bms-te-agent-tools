@@ -601,9 +601,16 @@ def boost_tea_air_experience(
     tea_bytes: bytes,
     teams: tuple[int, ...] = (1, 5, 6),
     air_exp: int = 100,
+    team_names: dict[int, str] | None = None,
     team_motto: dict[int, str] | None = None,
 ) -> bytes:
-    """Set TeamClass.airExperience (byte +38 after entity_type) and optional teamMotto[200] in .tea."""
+    """Update TeamClass fields in .tea for selected teams.
+
+    Verified TeamClass offsets relative to repeated entity_type (`idx`):
+      +38  (u8)       : airExperience (0..100)
+      +445 (char[20]) : teamName (emitted as Tacview `Coalition=...`)
+      +465 (char[200]): teamMotto (TE briefing copy preserved across Auto Save)
+    """
     tea = bytearray(tea_bytes)
     if len(tea) < 48:
         return bytes(tea)
@@ -618,19 +625,13 @@ def boost_tea_air_experience(
         if vu_cr == 0 and 0 < vu_num < 100000 and who <= 7 and who == cteam:
             if who in teams:
                 tea[idx + 38] = max(0, min(100, air_exp))
-            if team_motto and who in team_motto:
-                # TeamClass layout after entity_type: teamName[20] at +542?, or locate right after teamName
-                # Empirically verified: teamMotto[200] begins 20 bytes after teamName (offset +20 from teamName)
-                # Scan within this TeamClass record for known TeamName or fixed offset (+512..+700 from idx)
-                pass
+            if team_names and who in team_names and idx + 465 <= len(tea):
+                set_null_terminated_field(tea, idx + 445, 20, team_names[who])
+            if team_motto and who in team_motto and idx + 665 <= len(tea):
+                set_null_terminated_field(tea, idx + 465, 200, team_motto[who])
             p = idx + 100
         else:
             p = idx + 1
-    # Replace template TE briefing motto in .tea if present (exact fixed 200-byte char buffer)
-    if team_motto and 1 in team_motto:
-        marker = tea.find(b"PILOTS\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
-        if marker != -1 and marker + 220 <= len(tea):
-            set_null_terminated_field(tea, marker + 20, 200, team_motto[1])
     return bytes(tea)
 
 
@@ -1235,12 +1236,17 @@ def build_carrier_strike_te(
     - Very inclement weather (wtype=3 locked across all 5 forecast slots, 1,000 ft overcast
       ceiling, 42,000-45,000 ft storm tops, 99% cloud cover, 952 hPa cyclonic storm).
     """
+    # Use TE_BMS_01_Low_Level.tac as base so all 7 KTO coalitions have proper names
+    # (Team 1 = "U.S.", Team 2 = "ROK", Team 6 = "DPRK") — avoiding TE_BMS_03's "PILOTS"/"---"
+    # placeholder names that confuse Tacview / BMS Companion friend-or-foe coloring!
+    base_tmpl = bms_dir / "Data" / "Campaign" / "TE_BMS_01_Low_Level.tac"
     dead_tmpl = bms_dir / "Data" / "Campaign" / "TE_BMS_03_F-16_DEAD.tac"
     qra_tmpl = bms_dir / "Data" / "Campaign" / "TE_BMS_06_F-18C_QRA.tac"
 
-    ordered, file_map, cmp_raw, _, sq_info_tmpl, pkg_tmpl, sq_tmpl, dead_units = extract_template_records(
-        dead_tmpl, bms_dir
+    ordered, file_map, cmp_raw, _, sq_info_tmpl, pkg_tmpl, sq_tmpl, _ = extract_template_records(
+        base_tmpl, bms_dir
     )
+    _, _, _, _, _, _, _, dead_units = extract_template_records(dead_tmpl, bms_dir)
     _, _, _, _, _, _, _, qra_units = extract_template_records(qra_tmpl, bms_dir)
     tf_tmpl = qra_units[8005]        # 76-byte stationary CVN TaskForceClass template
     sa10_tmpl = dead_units[8005]     # Team 6 SA-10 (S-300P) Battalion
@@ -1879,7 +1885,7 @@ def build_carrier_strike_te(
 
     # Update .te team points cleanly (Team 1 U.S. vs Team 6 DPRK)
     te_txt = file_map[".te"].decode("ascii", errors="replace")
-    te_txt = te_txt.replace("1 66 26", "1 100 0").replace("6 20 0", "6 60 0")
+    te_txt = te_txt.replace("1 25 25", "1 100 0").replace("6 0 0", "6 60 0")
     file_map[".te"] = te_txt.encode("ascii")
 
     write_companion_twx(
