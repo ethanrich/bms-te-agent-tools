@@ -782,18 +782,18 @@ def build_dmz_armor_ambush_te(
         10: (191, 1),   # AN/ASQ-213 HTS
         11: (182, 1),   # AN/AAQ-33 SNIPER
     }
-    # SEAD / Precision Wing (Lobo 1): 2x AGM-88 HARM + 4x GBU-12 + ALQ-184 + HTS + Sniper + 4x A/A!
+    # DEAD / SEAD Escort 4-Ship (Lobo 1): 4x AIM-120C + 1x AIM-9X + 1x HARM + 4x GBU-12 + ALQ-184 + HTS + Sniper!
     lo_viper_lobo = {
         0: (492, 51),
-        1: (159, 1),
-        2: (176, 1),
+        1: (159, 1),    # AIM-120C
+        2: (159, 1),    # AIM-120C
         3: (157, 1),    # AGM-88 HARM
         4: (288, 2),    # 2x GBU-12B/B
         5: (189, 1),    # AN/ALQ-184 ECM
         6: (288, 2),    # 2x GBU-12B/B
-        7: (157, 1),    # AGM-88 HARM
-        8: (176, 1),
-        9: (159, 1),
+        7: (159, 1),    # AIM-120C
+        8: (176, 1),    # AIM-9X
+        9: (159, 1),    # AIM-120C
         10: (191, 1),   # AN/ASQ-213 HTS
         11: (182, 1),   # AN/AAQ-33 SNIPER
     }
@@ -897,7 +897,7 @@ def build_dmz_armor_ambush_te(
     )
     fl_lobo1 = _make_airborne_combat_flight(
         fl_vu=lobo1_vu, pkg_vu=pkg_cas_vu, fl_cid=alloc_cid(), pkg_cid=pkg_cas_cid,
-        sq=sq_specs["blue_f16"], count=2, slot_start=1, mission=12, cs_name="Lobo", cs_num=1,
+        sq=sq_specs["blue_f16"], count=4, slot_start=1, mission=12, cs_name="Lobo", cs_num=1,
         loadout=lo_viper_lobo, spawn_grid=(505, 452), spawn_alt_ft=8500, behind_grid=(505, 440),
         ip_grid=(505, 474), target_grid=red_sa3_pos, target_alt_ft=9000,
         target_vu=None, target_bldg=255, target_act=19, route_act=19, target_flags=0x6001,
@@ -946,8 +946,8 @@ def build_dmz_armor_ambush_te(
     kst_min = ((cur_time // 60_000) + KTO_TIMEZONE * 60) % 1440
     kst_str = f"{kst_min // 60:02d}:{kst_min % 60:02d} KST"
     briefing = (
-        f"DMZ TANK BUST ({kst_str} Golden Hour): Shred 2 DPRK T-55 battalions & convoy in Hyon-Ni "
-        f"valley! Viper 1 (6x Mav + 4x CBU-97) or Lobo 1 (HARM + GBU-12). Watch SA-3, Su-25 & MiG-29S!"
+        f"DMZ TANK BUST ({kst_str} Golden Hour): Shred 2 T-55 battalions & convoy in Hyon-Ni "
+        f"valley! Viper 1 (2x Mav/CBU-97) or Lobo 1 (4x DEAD: HARM/GBU-12/5x A-A). Watch SA-3, Su-25 & MiG-29S!"
     )
     new_cmp = replace_cmp_squadron_table(
         bytearray(cmp_raw), sq_infos, briefing=briefing, new_name=new_name,
