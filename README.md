@@ -12,6 +12,7 @@ A zero-dependency Python toolkit for **inspecting**, **querying**, **synthesizin
 | `query_bms_db.py` | Queries `Falcon4_CT/UCD/VCD/WLD/WCD.xml`, `Strings.txt`, `TERRAIN_POLAK.BIL`, `CampObjData.XML`, `Te_New_Nt.tac`, and `Data\Sim\Acdata\*.txtpb` for aircraft `CtIdx`/weights/pylons, weapon IDs, callsigns, KTO terrain elevations/mountains, all 80 KTO static airbases, coastal airbases with verified `0 ft` offshore carrier zones, carrier TaskForce `CtIdx`/rosters, and aerial refueling tanker boom/drogue capabilities. |
 | `make_te.py` | Clones stock `TE_BMS_06_F-18C_QRA.tac` into a 1v1 carrier intercept TE, swapping player/enemy aircraft & validated pylon loadouts, syncing `plane_stats[4]` & `FuelWeight`, updating `.cmp` metadata & `SquadronInfo`, recompressing, and verifying. |
 | `te_builder.py` | General-purpose **multi-flight TE synthesizer** (reusable Python library + CLI presets): builds arbitrary numbers of Squadrons, single- or multi-flight Packages, Flights (1–4 ship), airborne formations, multi-carrier steaming TaskForces, deployed Ground SAM/AAA Battalions, and authentic per-severity `.twx` storm weather. |
+| `build_f16_tes.py` | Fast-action airborne-start **KTO F-16CM-50 TE presets** (`TE_F16_Seoul_Scramble_Furball`, `TE_F16_Canyon_Weasel_DEAD`, `TE_F16_DMZ_Armor_Ambush`) built on top of `te_builder.py`. |
 | `audit_te.py` | Strict sequential (non-heuristic) byte-for-byte binary verifier that checks stream alignment across `Flight`, `Package`, `Squadron`, `TaskForce`, and `Battalion` records, `plane_stats[4]` vs `roster` (catching ghost 2D slots), unique `vu_id`/`camp_id`, non-overlapping squadron slots, bidirectional Package↔Flight links, and `.cmp` `SquadronInfo` consistency. |
 
 ---
@@ -77,6 +78,9 @@ python te_builder.py mountain-dogfight --name TE_24v24_Mountain_Guns_Only --time
 
 # 3-Carrier 80 NM Coastal Airbase Strike in Very Inclement Storm Weather (CVN-71/70/65, 36 Super Hornets + Growlers/E-2C/MH-60R/KC-10 vs Kalma AB)
 python te_builder.py carrier-strike --name TE_3Carrier_Coastal_Strike --distance-nm 80 --time 11:00 --weather 3 --temp 8
+
+# Fast-Action KTO F-16CM-50 TEs (Seoul BVR Scramble, Changjin Canyon Wild Weasel DEAD, Golden-Hour DMZ Armor Ambush)
+python build_f16_tes.py --mission all
 ```
 
 ### 4. Strict Binary Audit (`audit_te.py`)
